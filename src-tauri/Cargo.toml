@@ -1,0 +1,43 @@
+[package]
+name = "smartxterm"
+version = "1.0.0"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# SSH 协议：russh 用 ring 作为加密后端（windows-gnu 下可编译，无需 NASM）
+russh = { version = "0.54", default-features = false, features = ["ring", "flate2", "rsa"] }
+russh-sftp = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+futures-core = "0.3"
+chrono = "0.4"
+base64 = "0.22"
+rfd = "0.18.0"
+# 剪贴板读写走后端：绕过 WebView2 navigator.clipboard 的权限询问弹窗
+arboard = "3"
+# 串口控制台（调试 Linux 系统控制台）
+serialport = "4"
+# 本地终端（PowerShell/WSL）：ConPTY API（0.52 已在依赖树，HANDLE = isize）
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+    "Win32_System_Pipes",
+    "Win32_System_IO",
+    "Win32_Storage_FileSystem",
+] }
+
+[profile.release]
+opt-level = 2
+strip = true
+# thin LTO + 单 codegen unit：死代码剔除 + 跨单元优化，exe 21.5MB → 约 8.8MB
+# 代价：链接明显变慢（全量重编约 5-8 分钟）。测试期可临时改为 lto=false + codegen-units=16 提速
+lto = "thin"
+codegen-units = 1

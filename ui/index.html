@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>SmartXterm - SSH 终端(作者:心情)</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <!-- ============ 菜单栏 ============ -->
+  <div id="menubar">
+    <span id="menu-opt" class="menu-item">选项
+      <div class="menu-drop" hidden>
+        <div class="menu-entry" id="mi-term-appearance">终端外观</div>
+        <div class="menu-entry" id="mi-save-cfg">保存配置</div>
+        <div class="menu-entry" id="mi-import-cfg">导入配置</div>
+      </div>
+    </span>
+    <span id="menu-view" class="menu-item">视图
+      <div class="menu-drop" hidden>
+        <div class="menu-entry" id="mi-pane-1">单窗格</div>
+        <div class="menu-entry" id="mi-pane-2">双窗格（左右）</div>
+        <div class="menu-entry" id="mi-pane-4">四窗格（四宫格）</div>
+      </div>
+    </span>
+    <span id="menu-help" class="menu-item">帮助
+      <div class="menu-drop" hidden>
+        <div class="menu-entry" id="mi-guide">功能说明</div>
+        <div class="menu-entry" id="mi-about">关于</div>
+        <div class="menu-entry" id="mi-license">MIT 版权声明</div>
+      </div>
+    </span>
+    <span id="menu-theme" class="menu-item menu-right" title="切换亮/暗主题">🌙 暗黑模式</span>
+  </div>
+
+  <!-- ============ 主体：侧边栏 + 工作区 ============ -->
+  <div id="body">
+    <!-- 左侧边栏：竖排图标条（置顶按钮显隐面板）+ 面板 -->
+    <div id="sidebar">
+      <div id="side-strip">
+        <button id="btn-sidebar" class="strip-btn" title="显示/隐藏侧边栏">«</button>
+        <button class="strip-btn stab-icon active" data-tab="sessions" title="会话">🖥️</button>
+        <button class="strip-btn stab-icon" data-tab="sftp" title="SFTP">📁</button>
+        <button class="strip-btn stab-icon" data-tab="cmds" title="快捷命令">⚡</button>
+        <div class="strip-label" id="strip-label">会话</div>
+      </div>
+      <div id="side-panel">
+      <!-- 标签 1：历史连接树 -->
+      <div class="stab-page" id="stab-sessions">
+        <div class="side-title">会话 <span class="recent-hint">(双击连接 · 右键管理)</span></div>
+        <div id="side-history"></div>
+        <div class="side-bottom">
+          <button id="btn-grp-add" class="btn small">＋ 新建分组</button>
+        </div>
+      </div>
+
+      <!-- 标签 2：SFTP（作用于当前激活会话） -->
+      <div class="stab-page" id="stab-sftp" hidden>
+        <div class="path-row">
+          <input type="text" id="sftp-path" value="/" placeholder="远程路径" />
+          <span id="sftp-time" title="当前目录最后获取时间"></span>
+          <button id="btn-up" class="btn small" title="上级目录">↑</button>
+          <button id="btn-refresh" class="btn small" title="刷新">⟳</button>
+        </div>
+        <div id="sftp-list"></div>
+        <div class="ops-row">
+          <button id="btn-mkdir" class="btn small">新建</button>
+          <button id="btn-rename" class="btn small">改名</button>
+          <button id="btn-delete" class="btn small">删除</button>
+          <button id="btn-download" class="btn small">下载</button>
+          <button id="btn-upload" class="btn small">上传</button>
+        </div>
+        <div class="sftp-switch-row">
+          <label class="follow-wrap" title="终端执行 cd 时，SFTP 自动切换到对应目录">
+            <input type="checkbox" id="ck-follow" />自动切换
+          </label>
+          <label class="follow-wrap" title="终端下方显示服务器状态条（CPU/内存/网速/连接等，每秒刷新）">
+            <input type="checkbox" id="ck-sysmon" />状态监视
+          </label>
+        </div>
+      </div>
+
+      <!-- 标签 3：快捷命令（点击发送到当前终端） -->
+      <div class="stab-page" id="stab-cmds" hidden>
+        <div id="cmd-list"></div>
+        <div class="side-bottom">
+          <button id="btn-cmd-add" class="btn small">＋ 添加命令</button>
+          <button id="btn-grp-cmd-add" class="btn small">＋ 新建分组</button>
+        </div>
+      </div>
+      </div><!-- /side-panel -->
+    </div>
+
+    <!-- 侧边栏宽度拖动分隔条 -->
+    <div id="side-splitter" title="拖动调整侧边栏宽度"></div>
+
+    <!-- 右侧工作区 -->
+    <div id="right">
+      <!-- 标签栏：首页 + 各 SSH 会话 -->
+      <div id="tabbar"></div>
+
+      <div id="workspace">
+        <!-- ============ 首页 ============ -->
+        <div id="home-page">
+          <div class="home-hero">
+            <div class="home-logo">&gt;_</div>
+            <div class="home-name">SmartXterm</div>
+            <div class="home-sub">SSH 终端 · SFTP 文件传输 · 串口控制台</div>
+          </div>
+
+          <div class="home-card">
+            <div class="conn-grid">
+              <label class="lbl" for="sel-ctype">方式</label>
+              <select id="sel-ctype">
+                <option value="ssh">SSH</option>
+                <option value="serial">串口 Serial</option>
+              </select>
+
+              <label class="lbl" id="lbl-com" for="sel-com" hidden>串口</label>
+              <div class="cred-cell" id="com-cell" hidden>
+                <select id="sel-com"></select>
+                <button id="btn-com-refresh" class="btn" title="重新枚举系统串口">↻</button>
+              </div>
+
+              <label class="lbl" id="lbl-baud" for="sel-baud" hidden>波特率</label>
+              <select id="sel-baud" hidden>
+                <option value="9600">9600</option>
+                <option value="19200">19200</option>
+                <option value="38400">38400</option>
+                <option value="57600">57600</option>
+                <option value="115200" selected>115200</option>
+                <option value="230400">230400</option>
+                <option value="460800">460800</option>
+                <option value="921600">921600</option>
+              </select>
+
+              <label class="lbl" id="lbl-data" for="sel-data" hidden>数据位</label>
+              <select id="sel-data" hidden>
+                <option value="8" selected>8</option>
+                <option value="7">7</option>
+              </select>
+
+              <label class="lbl" id="lbl-parity" for="sel-parity" hidden>校验位</label>
+              <select id="sel-parity" hidden>
+                <option value="none" selected>无 N</option>
+                <option value="odd">奇 O</option>
+                <option value="even">偶 E</option>
+              </select>
+
+              <label class="lbl" id="lbl-stop" for="sel-stop" hidden>停止位</label>
+              <select id="sel-stop" hidden>
+                <option value="1" selected>1</option>
+                <option value="2">2</option>
+              </select>
+
+              <label class="lbl" id="lbl-host" for="in-host">主机</label>
+              <input type="text" id="in-host" placeholder="192.168.1.100" />
+              <label class="lbl" id="lbl-port" for="in-port">端口</label>
+              <input type="text" id="in-port" value="22" />
+
+              <label class="lbl" id="lbl-user" for="in-user">用户</label>
+              <input type="text" id="in-user" placeholder="root" />
+              <label class="lbl" id="lbl-auth" for="sel-auth">认证</label>
+              <select id="sel-auth">
+                <option value="password">密码</option>
+                <option value="key">私钥</option>
+              </select>
+
+              <label class="lbl" id="lbl-cred" for="in-password">密码</label>
+              <div class="cred-cell" id="cred-cell">
+                <input type="password" id="in-password" placeholder="登录密码" />
+                <input type="text" id="in-keypath" placeholder="私钥路径,如 C:\Users\x\.ssh\id_rsa" hidden />
+                <button id="btn-keypick" class="btn" hidden>浏览</button>
+              </div>
+              <label class="lbl" for="in-remark">备注</label>
+              <input type="text" id="in-remark" placeholder="显示在侧边栏和标签页" />
+
+              <label class="lbl" id="lbl-keypass" for="in-keypass" hidden>私钥口令</label>
+              <input type="password" id="in-keypass" placeholder="私钥口令(可选)" hidden />
+
+              <label class="lbl">本地终端</label>
+              <div class="local-cell">
+                <button id="btn-wsl" class="btn">WSL</button>
+                <button id="btn-psh" class="btn">PowerShell</button>
+              </div>
+              <div></div>
+              <div></div>
+
+              <div class="conn-btn-cell">
+                <button id="btn-conn" class="btn primary">连 接</button>
+              </div>
+              <div id="conn-error" class="conn-error" hidden></div>
+            </div>
+          </div>
+
+          <div class="home-card">
+            <input type="text" id="home-search" placeholder="搜索历史连接或服务器名称…" />
+            <div class="recent-title">历史连接 <span class="recent-hint">(单击填表 · 双击连接 · 侧边栏右键可设备注和分组)</span></div>
+            <div id="recent-grid"></div>
+          </div>
+        </div>
+
+        <!-- ============ 会话页（终端占满，SFTP 在左侧边栏） ============ -->
+        <div id="session-page" hidden>
+          <div id="main">
+            <!-- 多窗格布局容器：JS 按窗格模式（1/2/4）填充窗格 -->
+            <div id="pane-grid" data-mode="1"></div>
+            <!-- 真实终端面板：仅存在于焦点窗格（renderPanes 移动此元素） -->
+            <div id="term-panel" class="panel" hidden>
+              <div class="panel-head">终端
+                <span class="head-btns" id="term-head-btns">
+                  <button id="btn-broadcast" class="btn small" hidden>同步输入</button>
+                  <button id="btn-clear" class="btn small">清屏</button>
+                  <button id="btn-savelog" class="btn small">保存日志</button>
+                </span>
+              </div>
+              <div id="term-wrap">
+                <pre id="term" tabindex="0"></pre>
+                <div id="drop-mask" hidden>松开鼠标，上传到当前目录</div>
+              </div>
+            </div>
+            <!-- 终端下方快捷命令条：作用于焦点窗格的会话 -->
+            <div id="cmd-bar"></div>
+            <!-- 服务器状态条：每 2s 刷新，可在 SFTP 页开关 -->
+            <div id="sysbar" hidden></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ 状态栏 ============ -->
+  <div id="statusbar">
+    <span id="st-conn">未连接</span>
+    <span class="sep">|</span>
+    <span id="st-sftp">SFTP 就绪</span>
+    <span id="st-progress"></span>
+    <span id="st-right" title="SmartXterm"></span>
+  </div>
+
+  <!-- ============ 弹窗 ============ -->
+  <div id="modal-mask" hidden>
+    <div id="modal-box">
+      <div id="modal-title">提示</div>
+      <div id="modal-body"></div>
+      <div id="modal-btns">
+        <button id="dlg-cancel" class="btn">取消</button>
+        <button id="dlg-ok" class="btn primary">确定</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="main.js"></script>
+</body>
+</html>

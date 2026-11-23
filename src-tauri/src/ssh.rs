@@ -1,0 +1,321 @@
+// SSH 会话模块（多会话版）：支持同时打开多个 SSH 终端。
+// 每条连接分配独立 id，事件（ssh-data/ssh-info/ssh-closed）携带 id 供前端路由；
+// 负责建立连接、认证、打开交互式 shell（PTY），后台任务双向转发数据。
+
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use russh::client::{self, Handle};
+use russh::keys::{load_secret_key, PrivateKeyWithHashAlg};
+use russh::{ChannelMsg, Disconnect};
+use serde::Serialize;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tauri::{AppHandle, Emitter};
+use tokio::sync::mpsc;
+
+// ---------------------------------------------------------------- 事件载荷
+
+#[derive(Clone, Serialize)]
+pub struct DataEvent {
+    pub id: u32,
+    pub time: String,
+    pub data: String, // base64（按字节流传输，前端按会话拼流，避免多字节 UTF-8 被切断）
+}
+
+#[derive(Clone, Serialize)]
+pub struct InfoEvent {
+    pub id: Option<u32>, // None = 全局消息
+    pub time: String,
+    pub level: String, // info / error / ok
+    pub text: String,
+}
+
+#[derive(Clone, Serialize)]
+pub struct ClosedEvent {
+    pub id: u32,
+}
+
+pub fn now_stamp() -> String {
+    chrono::Local::now().format("%H:%M:%S%.3f").to_string()
+}
+
+pub fn emit_info(app: &AppHandle, id: Option<u32>, level: &str, text: String) {
+    let _ = app.emit("ssh-info", InfoEvent { id, time: now_stamp(), level: level.into(), text });
+}
+
+pub fn emit_data(app: &AppHandle, id: u32, bytes: &[u8]) {
+    let _ = app.emit("ssh-data", DataEvent { id, time: now_stamp(), data: B64.encode(bytes) });
+}
+
+// ---------------------------------------------------------------- 客户端 Handler
+
+pub struct ClientHandler;
+
+impl client::Handler for ClientHandler {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+        &mut self,
+        _server_public_key: &russh::keys::PublicKey,
+    ) -> Result<bool, Self::Error> {
+        // TODO: 指纹校验 / known_hosts 管理（框架阶段先放行）
+        Ok(true)
+    }
+}
+
+// ---------------------------------------------------------------- 连接状态
+
+/// 连接 Handle 槽位：russh 0.54 的 Handle 不可 Clone，
+/// SFTP 等操作按「取出 -> 使用 -> 归还」方式共用
+pub type HandleSlot = Arc<Mutex<Option<Handle<ClientHandler>>>>;
+
+/// 一条活动连接的句柄集合
+pub struct Conn {
+    pub handle: HandleSlot,
+    pub input_tx: mpsc::Sender<Vec<u8>>,
+    pub abort: tokio::task::AbortHandle,
+    pub closed: Arc<AtomicBool>,
+}
+
+pub struct SshInner {
+    pub conns: Mutex<HashMap<u32, Conn>>,
+}
+
+pub struct SshState {
+    pub rt: tokio::runtime::Runtime,
+    pub inner: Arc<SshInner>,
+}
+
+static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+
+/// 分配下一个会话 id（SSH 与本地终端共用，前端按 id 统一路由）
+pub fn alloc_id() -> u32 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+impl Default for SshState {
+    fn default() -> Self {
+        Self {
+            // 内存优化：SSH/SFTP 为 IO 型任务，4 个 worker 线程足够
+            // （Runtime::new() 默认每 CPU 核一个线程，多核机器白占内存）
+            rt: tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .build()
+                .expect("创建 tokio runtime 失败"),
+            inner: Arc::new(SshInner { conns: Mutex::new(HashMap::new()) }),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 连接参数
+
+#[derive(Clone)]
+pub struct ConnectParams {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub auth: String, // password / key
+    pub password: String,
+    pub key_path: String,
+    pub key_pass: String,
+    pub term: String, // 终端类型（TERM），决定服务器是否下发颜色码等能力
+}
+
+// ---------------------------------------------------------------- 认证与 shell 建立
+
+async fn authenticate(h: &mut Handle<ClientHandler>, p: &ConnectParams) -> Result<(), String> {
+    match p.auth.as_str() {
+        "key" => {
+            if p.key_path.is_empty() {
+                return Err("未指定私钥路径".into());
+            }
+            let path = std::path::Path::new(&p.key_path);
+            if !path.exists() {
+                return Err(format!("私钥文件不存在: {}", p.key_path));
+            }
+            let key = load_secret_key(path, Some(p.key_pass.as_str()).filter(|s| !s.is_empty()))
+                .map_err(|e| format!("读取私钥失败 ({}): {e}", p.key_path))?;
+            let hash = h
+                .best_supported_rsa_hash()
+                .await
+                .map_err(|e| format!("协商 RSA 哈希失败: {e}"))?
+                .flatten();
+            let res = h
+                .authenticate_publickey(&p.username, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
+                .await
+                .map_err(|e| format!("密钥认证失败: {e}"))?;
+            if !res.success() {
+                return Err("密钥认证被服务器拒绝".into());
+            }
+        }
+        _ => {
+            let res = h
+                .authenticate_password(&p.username, &p.password)
+                .await
+                .map_err(|e| format!("密码认证失败: {e}"))?;
+            if !res.success() {
+                return Err("密码认证被服务器拒绝".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 后台 IO 循环：终端输入 -> 服务器；服务器数据 -> 前端事件
+async fn io_loop(
+    app: AppHandle,
+    inner: Arc<SshInner>,
+    id: u32,
+    closed: Arc<AtomicBool>,
+    mut channel: russh::Channel<russh::client::Msg>,
+    mut input_rx: mpsc::Receiver<Vec<u8>>,
+) {
+    loop {
+        tokio::select! {
+            r = input_rx.recv() => {
+                match r {
+                    Some(data) => {
+                        if channel.data(&data[..]).await.is_err() {
+                            emit_info(&app, Some(id), "error", "发送输入失败，连接已断开".into());
+                            break;
+                        }
+                    }
+                    None => break, // Conn 已被丢弃
+                }
+            }
+            msg = channel.wait() => {
+                match msg {
+                    Some(ChannelMsg::Data { ref data }) => emit_data(&app, id, data),
+                    Some(ChannelMsg::ExtendedData { ref data, .. }) => emit_data(&app, id, data),
+                    Some(ChannelMsg::ExitStatus { .. }) => {}
+                    Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
+                        emit_info(&app, Some(id), "error", "服务器已断开连接".into());
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    closed.store(true, Ordering::Relaxed);
+    // 只清理仍然属于本连接的条目（若该 id 已被重新连接占用则不动）
+    if let Ok(mut map) = inner.conns.lock() {
+        let same = map.get(&id).map(|c| Arc::ptr_eq(&c.closed, &closed)).unwrap_or(false);
+        if same {
+            map.remove(&id);
+        }
+    }
+    let _ = app.emit("ssh-closed", ClosedEvent { id });
+}
+
+/// 建立连接并打开交互式 shell；成功返回 (Handle, IO任务句柄)
+async fn setup(
+    app: AppHandle,
+    inner: Arc<SshInner>,
+    id: u32,
+    p: ConnectParams,
+    input_rx: mpsc::Receiver<Vec<u8>>,
+    closed: Arc<AtomicBool>,
+) -> Result<(Handle<ClientHandler>, tokio::task::AbortHandle), String> {
+    emit_info(&app, Some(id), "info", format!("正在连接 {}:{} …", p.host, p.port));
+
+    let config = Arc::new(client::Config {
+        keepalive_interval: Some(Duration::from_secs(15)),
+        ..Default::default()
+    });
+
+    let mut h = client::connect(config, (p.host.as_str(), p.port), ClientHandler)
+        .await
+        .map_err(|e| format!("连接 {}:{} 失败: {e}", p.host, p.port))?;
+
+    authenticate(&mut h, &p).await?;
+
+    let channel = h
+        .channel_open_session()
+        .await
+        .map_err(|e| format!("打开会话通道失败: {e}"))?;
+    channel
+        .request_pty(false, &p.term, 120, 32, 0, 0, &[])
+        .await
+        .map_err(|e| format!("申请 PTY 失败: {e}"))?;
+    channel
+        .request_shell(true)
+        .await
+        .map_err(|e| format!("请求 shell 失败: {e}"))?;
+
+    let io_app = app.clone();
+    let abort = tokio::spawn(io_loop(io_app, inner, id, closed, channel, input_rx)).abort_handle();
+
+    Ok((h, abort))
+}
+
+/// 连接入口：由 main.rs 的 ssh_connect 异步命令调用（在 tauri async runtime 上执行，
+/// 不阻塞 UI 线程），返回新会话 id
+pub async fn connect(app: AppHandle, state: &SshState, p: ConnectParams) -> Result<u32, String> {
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+
+    let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>(256);
+    let closed = Arc::new(AtomicBool::new(false));
+    let inner = state.inner.clone();
+    let (h, abort) = setup(app, inner, id, p, input_rx, closed.clone()).await?;
+
+    state.inner.conns.lock().unwrap().insert(
+        id,
+        Conn {
+            handle: Arc::new(Mutex::new(Some(h))),
+            input_tx,
+            abort,
+            closed,
+        },
+    );
+    Ok(id)
+}
+
+/// 断开指定会话
+pub fn disconnect(state: &SshState, id: u32) {
+    let Some(conn) = state.inner.conns.lock().unwrap().remove(&id) else {
+        return;
+    };
+    conn.closed.store(true, Ordering::Relaxed);
+    conn.abort.abort();
+    let Some(h) = conn.handle.lock().unwrap().take() else {
+        return;
+    };
+    state.rt.spawn(async move {
+        let _ = h.disconnect(Disconnect::ByApplication, "", "English").await;
+    });
+}
+
+/// 连接是否存活
+pub fn is_connected(state: &SshState, id: u32) -> bool {
+    state
+        .inner
+        .conns
+        .lock()
+        .unwrap()
+        .get(&id)
+        .map(|c| !c.closed.load(Ordering::Relaxed))
+        .unwrap_or(false)
+}
+
+/// 取指定会话的 Handle 槽位克隆（SFTP 等复用同一连接）
+pub fn handle_slot(state: &SshState, id: u32) -> Result<HandleSlot, String> {
+    let map = state.inner.conns.lock().unwrap();
+    let conn = map.get(&id).ok_or("会话不存在或已断开")?;
+    if conn.closed.load(Ordering::Relaxed) {
+        return Err("连接已断开".into());
+    }
+    Ok(conn.handle.clone())
+}
+
+/// 向指定会话终端写入输入
+pub fn send_input(state: &SshState, id: u32, data: Vec<u8>) -> Result<(), String> {
+    let map = state.inner.conns.lock().unwrap();
+    let conn = map.get(&id).ok_or("会话不存在或已断开")?;
+    conn.input_tx
+        .try_send(data)
+        .map_err(|_| "终端输入队列已满或连接已关闭".into())
+}
