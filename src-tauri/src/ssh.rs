@@ -75,6 +75,8 @@ pub type HandleSlot = Arc<Mutex<Option<Handle<ClientHandler>>>>;
 pub struct Conn {
     pub handle: HandleSlot,
     pub input_tx: mpsc::Sender<Vec<u8>>,
+    /// PTY 尺寸调整通道：前端布局变化 -> io_loop 里 window_change 通知远端
+    pub resize_tx: mpsc::Sender<(u16, u16)>,
     pub abort: tokio::task::AbortHandle,
     pub closed: Arc<AtomicBool>,
 }
@@ -172,6 +174,7 @@ async fn io_loop(
     closed: Arc<AtomicBool>,
     mut channel: russh::Channel<russh::client::Msg>,
     mut input_rx: mpsc::Receiver<Vec<u8>>,
+    mut resize_rx: mpsc::Receiver<(u16, u16)>,
 ) {
     loop {
         tokio::select! {
@@ -184,6 +187,12 @@ async fn io_loop(
                         }
                     }
                     None => break, // Conn 已被丢弃
+                }
+            }
+            sz = resize_rx.recv() => {
+                // 终端尺寸自适应：前端 fit 后上报行列数 -> SSH window_change
+                if let Some((cols, rows)) = sz {
+                    let _ = channel.window_change(cols as u32, rows as u32, 0, 0).await;
                 }
             }
             msg = channel.wait() => {
@@ -218,6 +227,7 @@ async fn setup(
     id: u32,
     p: ConnectParams,
     input_rx: mpsc::Receiver<Vec<u8>>,
+    resize_rx: mpsc::Receiver<(u16, u16)>,
     closed: Arc<AtomicBool>,
 ) -> Result<(Handle<ClientHandler>, tokio::task::AbortHandle), String> {
     emit_info(&app, Some(id), "info", format!("正在连接 {}:{} …", p.host, p.port));
@@ -247,7 +257,7 @@ async fn setup(
         .map_err(|e| format!("请求 shell 失败: {e}"))?;
 
     let io_app = app.clone();
-    let abort = tokio::spawn(io_loop(io_app, inner, id, closed, channel, input_rx)).abort_handle();
+    let abort = tokio::spawn(io_loop(io_app, inner, id, closed, channel, input_rx, resize_rx)).abort_handle();
 
     Ok((h, abort))
 }
@@ -258,20 +268,36 @@ pub async fn connect(app: AppHandle, state: &SshState, p: ConnectParams) -> Resu
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
 
     let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>(256);
+    let (resize_tx, resize_rx) = mpsc::channel::<(u16, u16)>(4);
     let closed = Arc::new(AtomicBool::new(false));
     let inner = state.inner.clone();
-    let (h, abort) = setup(app, inner, id, p, input_rx, closed.clone()).await?;
+    let (h, abort) = setup(app, inner, id, p, input_rx, resize_rx, closed.clone()).await?;
 
     state.inner.conns.lock().unwrap().insert(
         id,
         Conn {
             handle: Arc::new(Mutex::new(Some(h))),
             input_tx,
+            resize_tx,
             abort,
             closed,
         },
     );
     Ok(id)
+}
+
+/// 终端尺寸自适应：前端布局/窗口变化时上报新行列数，转发给 io_loop 通知远端 PTY
+pub fn resize_pane(state: &SshState, id: u32, cols: u32, rows: u32) {
+    let tx = state
+        .inner
+        .conns
+        .lock()
+        .unwrap()
+        .get(&id)
+        .map(|c| c.resize_tx.clone());
+    if let Some(tx) = tx {
+        let _ = tx.try_send((cols as u16, rows as u16));
+    }
 }
 
 /// 断开指定会话

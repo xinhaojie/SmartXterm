@@ -540,22 +540,9 @@ body.side-hidden #side-splitter { display: none; }
 #pane-grid[data-mode="4"] .panel-head { display: none; }
 /* 单窗格模式：窗格头隐藏（与旧版外观一致） */
 #pane-grid[data-mode="1"] .pane-head { display: none; }
-/* 非焦点窗格的只读终端视图 */
-.term-pane-view {
-  flex: 1;
-  min-height: 0;
-  margin: 0;
-  overflow-y: auto;
-  overflow-x: hidden;
-  padding: 6px 10px;
-  background: var(--term-bg);
-  color: var(--term-text);
-  font-family: var(--term-font, Consolas, "Courier New", monospace);
-  font-size: var(--term-size, 13px);
-  line-height: 1.45;
-  white-space: pre-wrap;
-  word-break: break-all;
-}
+/* 会话终端容器：窗格内自适应填满（xterm fit 依赖容器尺寸） */
+.xterm-box { flex: 1; min-height: 0; height: 100%; }
+.pane-body > .xterm-box { flex: 1; min-height: 0; }
 /* 首页占位窗格 */
 .pane-home {
   flex: 1;
@@ -675,20 +662,13 @@ input:focus, select:focus {
   min-height: 0;
   overflow: hidden;
 }
-#term {
+#term-container {
+  position: relative;
   height: 100%;
-  overflow-y: auto;
-  overflow-x: hidden;
-  padding: 6px 10px;
+  padding: 4px 8px;
   background: var(--term-bg);
-  color: var(--term-text);
-  font-family: var(--term-font, Consolas, "Courier New", monospace);
-  font-size: var(--term-size, 13px);
-  line-height: 1.45;
-  white-space: pre-wrap;
-  word-break: break-all;
-  outline: none;
 }
+.xterm-box { height: 100%; }
 #drop-mask {
   position: absolute;
   inset: 0;
@@ -704,23 +684,9 @@ input:focus, select:focus {
   pointer-events: none;
   z-index: 10;
 }
-/* 终端直接键入：聚焦无边框、文本光标 */
-#term:focus { outline: none; }
-#term { cursor: text; }
+/* 聚焦/光标样式由 xterm 库（lib/xterm.css）管理 */
 
-/* 终端竖线光标：阶跃闪烁（硬开合不渐变，终端风格） */
-.term-cursor {
-  display: inline-block;
-  width: 2px;
-  height: 1.05em;
-  margin-left: 1px;
-  background: var(--term-text);
-  vertical-align: text-bottom;
-  animation: caret-blink 1.1s step-end infinite;
-}
-@keyframes caret-blink {
-  50% { opacity: 0; }
-}
+/* 竖线光标由 xterm（cursorStyle:"bar" + cursorBlink）原生渲染 */
 
 /* 终端外观设置弹窗 */
 .dlg-appear .dlg-check { display: flex; align-items: center; gap: 6px; margin-bottom: 10px; font-size: 13px; cursor: pointer; }

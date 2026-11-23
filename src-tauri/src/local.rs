@@ -9,7 +9,7 @@ use tauri::{AppHandle, Emitter};
 
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS};
 use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
-use windows_sys::Win32::System::Console::{ClosePseudoConsole, CreatePseudoConsole, COORD, HPCON};
+use windows_sys::Win32::System::Console::{ClosePseudoConsole, CreatePseudoConsole, ResizePseudoConsole, COORD, HPCON};
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, InitializeProcThreadAttributeList,
@@ -27,6 +27,8 @@ const ROWS: i16 = 32;
 struct LocalSession {
     /// 终端输入通道； Sender 被丢弃后写线程自然退出
     tx: Sender<Vec<u8>>,
+    /// ConPTY 句柄（尺寸调整用；windows-sys 0.52 中为 isize，可放 Mutex 内）
+    hpc: HPCON,
     /// 关闭动作（ClosePseudoConsole + 结束进程）
     closer: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -39,6 +41,17 @@ fn registry() -> &'static Mutex<HashMap<u32, LocalSession>> {
 
 pub fn is_local(id: u32) -> bool {
     registry().lock().unwrap().contains_key(&id)
+}
+
+/// 终端尺寸自适应：调整 ConPTY 行列数（本地 shell 随前端布局变化重排）
+pub fn resize(id: u32, cols: u32, rows: u32) {
+    let map = registry().lock().unwrap();
+    if let Some(l) = map.get(&id) {
+        let size = COORD { X: cols as i16, Y: rows as i16 };
+        unsafe {
+            ResizePseudoConsole(l.hpc, size);
+        }
+    }
 }
 
 /// 向本地终端写入输入
@@ -127,6 +140,7 @@ pub fn start(app: AppHandle, kind: &str) -> Result<u32, String> {
         id,
         LocalSession {
             tx,
+            hpc,
             closer: Some(closer),
         },
     );

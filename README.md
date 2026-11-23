@@ -17,8 +17,8 @@
 - **标签可拖动排序**（首页标签固定最左）
 - 左侧边栏（图标条可折叠）：会话列表（绿点=连接中/灰点=已断开）、SFTP、快捷命令三个页签
 - 认证方式：密码 / 私钥（OpenSSH 格式，可带口令，支持文件浏览选择）
-- 交互式 shell（PTY），服务器输出实时显示（自动剥离 ANSI 转义序列）
-- 竖线闪烁输入光标，缓冲逐节点截断控制内存（长输出不撑爆 WebView）
+- 交互式 shell（PTY），**完整 ANSI 终端渲染**（[xterm.js](https://xtermjs.org/)）：颜色、光标控制、全屏程序（vim / htop / top）正常使用
+- 竖线闪烁输入光标（xterm 原生渲染）；回滚缓冲上限控制内存
 - 命令输入行、一键 Ctrl+C、清屏、终端日志保存到文件
 - 15s 心跳保活；断线自动检测，tab 划线标记
 
@@ -35,7 +35,7 @@
 - 下载：选单文件保存到本机
 - 操作：新建目录、重命名、删除（文件/空目录）
 - 上传/下载实时进度（状态栏百分比显示）
-- **cd 自动跟随**：勾选「自动切换」后（默认关闭，用户自行开启），终端里执行 `cd` 时 SFTP 面板自动切换到对应目录 —— 支持 Tab 补齐、方向键历史命令等场景（从终端屏幕镜像解析，不向 shell 注入任何命令）；含变量/通配等无法静态解析的命令自动放弃
+- **cd 自动跟随**：勾选「自动切换」后（默认关闭，用户自行开启），终端里执行 `cd` 时 SFTP 面板自动切换到对应目录 —— 支持 Tab 补齐、方向键历史命令等场景（从 xterm 屏幕缓冲解析，不向 shell 注入任何命令）；含变量/通配等无法静态解析的命令自动放弃
 
 ### 快捷命令
 - 侧栏分组管理常用命令，点击即发送到当前会话
@@ -59,8 +59,9 @@
   - SSH 协议：[russh 0.54](https://crates.io/crates/russh)（ring 加密后端，windows-gnu 免 NASM 可编译）
   - SFTP：[russh-sftp 3](https://crates.io/crates/russh-sftp)
   - 串口：[serialport 4](https://crates.io/crates/serialport)
-- **前端**：原生 HTML/JS/CSS，无打包器，编译期嵌入 exe
+- **前端**：原生 HTML/JS/CSS + [xterm.js](https://xtermjs.org/)（本地化引入，无打包器），编译期嵌入 exe
 - **通信**：Tauri command（耗时操作全部 async command）+ 事件推送（`ssh-data`/`ssh-info`/`ssh-closed`/`sftp-progress`，数据 base64 传输）
+- **终端尺寸自适应**：窗口/窗格布局变化 → FitAddon 适配行列数 → SSH window_change / ConPTY resize 同步远端
 - **体积优化**：thin LTO + 单 codegen unit，前端 brotli 压缩嵌入，exe 约 8.8MB
 
 ## 编译
@@ -80,8 +81,6 @@ build.cmd
 ## 已知限制 / TODO
 
 - [ ] 服务器主机指纹校验（known_hosts 管理，当前自动放行）
-- [ ] 终端 ANSI 全渲染（当前简化渲染，考虑集成 xterm.js）
-- [ ] 终端窗口尺寸自适应（服务端 resize）
 - [ ] 目录递归上传/下载
 - [ ] 密码/连接配置安全存储
 

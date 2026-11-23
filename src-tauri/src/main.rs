@@ -146,6 +146,19 @@ fn ssh_connected(state: State<ssh::SshState>, id: u32) -> bool {
     ssh::is_connected(&state, id)
 }
 
+/// 终端尺寸自适应：前端终端容器变化时上报新行列数（SSH window_change / ConPTY resize）。
+/// 串口无 PTY 概念，忽略
+#[tauri::command]
+fn ssh_resize(state: State<ssh::SshState>, id: u32, cols: u32, rows: u32) {
+    if serial::is_serial(id) {
+        return;
+    }
+    if local::is_local(id) {
+        return local::resize(id, cols, rows);
+    }
+    ssh::resize_pane(&state, id, cols, rows);
+}
+
 /// 终端输入：字符串按 UTF-8 原样发送（控制字符如 \x03 也走这里）。
 /// 串口 / 本地终端（PowerShell/WSL）与 SSH 会话共用此入口，按 id 分派。
 #[tauri::command]
@@ -345,6 +358,7 @@ fn main() {
             ssh_disconnect,
             ssh_connected,
             ssh_send,
+            ssh_resize,
             local_start,
             serial_list,
             serial_start,

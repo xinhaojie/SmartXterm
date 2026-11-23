@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <title>SmartXterm - SSH 终端(作者:心情)</title>
   <link rel="stylesheet" href="style.css" />
+  <link rel="stylesheet" href="lib/xterm.css" />
 </head>
 <body>
   <!-- ============ 菜单栏 ============ -->
@@ -214,7 +215,7 @@
                 </span>
               </div>
               <div id="term-wrap">
-                <pre id="term" tabindex="0"></pre>
+                <div id="term-container"></div>
                 <div id="drop-mask" hidden>松开鼠标，上传到当前目录</div>
               </div>
             </div>
@@ -249,6 +250,8 @@
     </div>
   </div>
 
+  <script src="lib/xterm.js"></script>
+  <script src="lib/xterm-addon-fit.js"></script>
   <script src="main.js"></script>
 </body>
 </html>

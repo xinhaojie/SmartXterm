@@ -8,12 +8,7 @@ const clipWrite = (t) => invoke("clipboard_write", { text: t });
 
 // ---------------------------------------------------------------- 元素引用
 const $ = (id) => document.getElementById(id);
-const term = $("term");
-// 终端竖线光标（闪烁输入提示）：保持位于终端内容末尾，任何内容写入后都要 mountCaret()
-const caretEl = document.createElement("span");
-caretEl.className = "term-cursor";
-function mountCaret() { term.appendChild(caretEl); }
-mountCaret();
+const termContainer = $("term-container");   // xterm 实例的挂载容器（随焦点窗格移动）
 const sftpList = $("sftp-list");
 const sftpPathInput = $("sftp-path");
 const sftpTimeEl = $("sftp-time");
@@ -33,15 +28,14 @@ const stSftp = $("st-sftp");
 const stProgress = $("st-progress");
 
 // ---------------------------------------------------------------- 状态
-// sessions: Map<id, {id, desc, termText, dec, curPath, entries:[], selEntry, closed}>
+// sessions: Map<id, {id, desc, term, termBox, fit, welcome, logText, dec, curPath, entries, selEntry, closed}>
+// term: 该会话的 xterm Terminal（完整 ANSI 渲染）；termBox: 其挂载容器（随窗格移动）
 const sessions = new Map();
 let activeId = "home";          // "home" 或数字会话 id
 let busyUploading = false;
 
-// 终端缓冲上限（内存优化）：每会话纯文本超 512KB 截到 256KB；
-// HTML 彩色快照体积约为纯文本 2-3 倍，超 1MB 退化为纯文本快照
-const TERM_TXT_MAX = 512_000, TERM_TXT_KEEP = 256_000, TERM_HTML_MAX = 1_000_000;
-let termCharCount = 0;          // 终端 DOM 当前字符数（免每次 flush 序列化整个 DOM 的开销）
+// 保存日志用的原始输出缓冲：超 2MB 截到 1MB（渲染内存由 xterm scrollback 上限控制）
+const LOG_TXT_MAX = 2_000_000, LOG_TXT_KEEP = 1_000_000;
 
 // ---------------------------------------------------------------- 通用工具
 
@@ -50,7 +44,6 @@ function stripAnsi(s) {
     .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")  // OSC（窗口标题等）
     .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")          // CSI（颜色/光标等）
     .replace(/\x1b[@-Z\\-_]/g, "");                     // 其余 ESC 序列
-    // 注意：\r、\b、\x07 等行编辑控制字符不在这里处理，交给 feedTerm 做真正的终端仿真
 }
 
 function b64ToBytes(b64) {
@@ -89,228 +82,18 @@ function esc(s) {
 listen("ssh-data", (e) => {
   const s = sessions.get(e.payload.id);
   if (!s) return;
-  if (!s.ansi) s.ansi = newAnsiState();
-  const segs = ansiSplit(s.ansi, s.dec.decode(b64ToBytes(e.payload.data), { stream: true }));
-  const { appended, edited } = feedTerm(s, segs);
-  let trimmed = false;
-  if (s.termText.length > TERM_TXT_MAX) { s.termText = s.termText.slice(-TERM_TXT_KEEP); trimmed = true; s.termHtml = ""; }
-  if (activeId === s.id) {
-    if (edited || trimmed) {
-      // 缓冲被退格/覆盖修改过：丢弃未刷新的增量，整段重渲染（历史颜色退化为纯文本）
-      pendingSegs = [];
-      s.termHtml = "";
-      term.textContent = s.termText;
-      termCharCount = s.termText.length;
-      mountCaret();
-      term.scrollTop = term.scrollHeight;
-    } else if (appended.length) {
-      appendTermDom(appended);
-    }
-  } else if (paneMode > 1 && paneSlots.includes(s.id)) {
-    // 多窗格模式：非焦点窗格的会话也在实时渲染（只读视图）
-    const view = paneViewEl(paneSlots.indexOf(s.id));
-    if (edited || trimmed) {
-      s.termHtml = "";
-      if (view) { view.textContent = s.termText; s.viewChars = s.termText.length; }
-    } else if (appended.length && view) {
-      const html = renderSegsInto(view, appended);
-      for (const seg of appended) s.viewChars = (s.viewChars || 0) + seg.text.length;
-      if (s.viewChars > TERM_TXT_MAX) s.viewChars = trimElNodes(view, s.viewChars);   // 后台视图同样封顶
-      s.termHtml = (s.termHtml || "") + html;
-      if (s.termHtml.length > TERM_HTML_MAX) s.termHtml = "";   // 快照超限：退化纯文本
-    }
-    if (view) view.scrollTop = view.scrollHeight;
-  }
+  const text = s.dec.decode(b64ToBytes(e.payload.data), { stream: true });
+  ensureTerm(s).write(text);   // xterm 内部带缓冲与渲染调度，数据洪流也不阻塞 UI
+  s.logText += stripAnsi(text);
+  if (s.logText.length > LOG_TXT_MAX) s.logText = s.logText.slice(-LOG_TXT_KEEP);
 });
-
-// ---------------------------------------------------------------- ANSI 颜色渲染（SGR → 彩色 span）
-// 文件夹/可执行文件变色需要两端配合：TERM=xterm-256color 等支持颜色的类型时，
-// 服务器 ls --color 才会下发 ANSI 颜色码（dircolors：目录 01;34 蓝、可执行 01;32 绿），
-// 客户端再把 SGR 序列渲染成彩色 span。
-
-const ANSI_PALETTE = [
-  "#000000", "#cd3131", "#0dbc79", "#e5e510", "#2472c8", "#bc3fbc", "#11a8cd", "#e5e5e5",
-  "#666666", "#f14c4c", "#23d18b", "#f5f543", "#3b8eea", "#d670d6", "#29b8db", "#ffffff",
-];
-function ansiColor(n) {
-  if (n < 16) return ANSI_PALETTE[n];
-  if (n < 232) {                     // 6×6×6 色立方
-    const c = [0, 95, 135, 175, 215, 255];
-    n -= 16;
-    return `rgb(${c[Math.floor(n / 36)]},${c[Math.floor((n % 36) / 6)]},${c[n % 6]})`;
-  }
-  const v = 8 + (n - 232) * 10;      // 24 级灰阶
-  return `rgb(${v},${v},${v})`;
-}
-
-function newAnsiState() {
-  return { pend: "", fg: null, bg: null, bold: false, dim: false, italic: false, underline: false, invert: false };
-}
-
-// 当前 SGR 状态 → CSS 片段（null 表示无样式、走主题默认色）
-function sgrCss(st) {
-  let fg = st.fg, bg = st.bg;
-  if (st.invert) {                   // 反显：前景背景互换，缺省侧用主题变量
-    const f = bg === null ? "var(--term-bg)" : bg;
-    const b = fg === null ? "var(--term-text)" : fg;
-    fg = f; bg = b;
-  }
-  const parts = [];
-  if (fg !== null) parts.push("color:" + fg);
-  if (bg !== null) parts.push("background:" + bg);
-  if (st.bold) parts.push("font-weight:700");
-  if (st.dim) parts.push("opacity:0.55");
-  if (st.italic) parts.push("font-style:italic");
-  if (st.underline) parts.push("text-decoration:underline");
-  return parts.length ? parts.join(";") : null;
-}
-
-// 应用一段 SGR 参数（ESC[ ... m）
-function applySgr(st, params) {
-  const a = params.length && params[0] !== "" ? params : ["0"];
-  for (let i = 0; i < a.length; i++) {
-    const n = a[i] === "" ? 0 : parseInt(a[i], 10) || 0;
-    if (n === 0) { st.fg = st.bg = null; st.bold = st.dim = st.italic = st.underline = st.invert = false; }
-    else if (n === 1) st.bold = true;
-    else if (n === 2) st.dim = true;
-    else if (n === 3) st.italic = true;
-    else if (n === 4) st.underline = true;
-    else if (n === 7) st.invert = true;
-    else if (n === 22) { st.bold = false; st.dim = false; }
-    else if (n === 23) st.italic = false;
-    else if (n === 24) st.underline = false;
-    else if (n === 27) st.invert = false;
-    else if (n >= 30 && n <= 37) st.fg = ansiColor(n - 30);
-    else if (n === 39) st.fg = null;
-    else if (n >= 40 && n <= 47) st.bg = ansiColor(n - 40);
-    else if (n === 49) st.bg = null;
-    else if (n >= 90 && n <= 97) st.fg = ansiColor(n - 90 + 8);
-    else if (n >= 100 && n <= 107) st.bg = ansiColor(n - 100 + 8);
-    else if (n === 38 || n === 48) {           // 扩展色：38;5;n（256 色）/ 38;2;r;g;b（真彩）
-      const isFg = n === 38;
-      const mode = parseInt(a[++i], 10) || 0;
-      if (mode === 5) {
-        const c = ansiColor(parseInt(a[++i], 10) || 0);
-        if (isFg) st.fg = c; else st.bg = c;
-      } else if (mode === 2) {
-        const col = `rgb(${parseInt(a[++i], 10) || 0},${parseInt(a[++i], 10) || 0},${parseInt(a[++i], 10) || 0})`;
-        if (isFg) st.fg = col; else st.bg = col;
-      }
-    }
-  }
-}
-
-// 原始文本 → [{text, css}] 纯文本段序列（相邻同样式合并；不完整序列残留到 st.pend）
-function ansiSplit(st, text) {
-  let out = st.pend + text;
-  st.pend = "";
-  const segs = [];
-  let cur = "";
-  let curCss = sgrCss(st);
-  const flush = () => {
-    if (!cur) return;
-    const last = segs[segs.length - 1];
-    if (last && last.css === curCss) last.text += cur;
-    else segs.push({ text: cur, css: curCss });
-    cur = "";
-  };
-  let i = 0;
-  while (i < out.length) {
-    const ch = out[i];
-    if (ch !== "\x1b") { cur += ch; i++; continue; }
-    flush();                      // 先落盘当前样式段（cur 是用旧样式攒的），序列可能改变样式
-    const c2 = out[i + 1];
-    if (c2 === undefined) { flush(); st.pend = "\x1b"; return segs; }
-    if (c2 === "[") {                                  // CSI
-      let j = i + 2, term = -1;
-      while (j < out.length) {
-        const cj = out[j];
-        if (cj >= "@" && cj <= "~") { term = j; break; }
-        if (!((cj >= "0" && cj <= "9") || cj === ";" || cj === "?" || (cj >= " " && cj <= "/"))) { term = j; break; }
-        j++;
-      }
-      if (term === -1) { flush(); st.pend = out.slice(i); return segs; }
-      if (out[term] === "m") applySgr(st, out.slice(i + 2, term).split(";"));
-      curCss = sgrCss(st);
-      i = term + 1;
-    } else if (c2 === "]") {                           // OSC（窗口标题等）：吞到 BEL / ST
-      const bel = out.indexOf("\x07", i + 2);
-      const stc = out.indexOf("\x1b\\", i + 2);
-      if (bel === -1 && stc === -1) { flush(); st.pend = out.slice(i); return segs; }
-      i = bel !== -1 && (stc === -1 || bel < stc) ? bel + 1 : stc + 2;
-    } else if (c2 >= "@" && c2 <= "_") {
-      i += 2;                                          // 两字符 ESC 序列
-    } else if (c2 >= " " && c2 <= "/") {               // 中间字节序列（如 ESC ( B）
-      let j = i + 2;
-      while (j < out.length && out[j] >= " " && out[j] <= "/") j++;
-      if (j >= out.length || out[j] < "@" || out[j] > "~") { flush(); st.pend = out.slice(i); return segs; }
-      i = j + 1;
-    } else {
-      i++;                                             // 非法：吞 ESC
-    }
-  }
-  flush();
-  return segs;
-}
-
-// ---------------------------------------------------------------- 行编辑处理（简化终端仿真）
-// bash 退格回显的是「\b 空格 \b」三连（净效果=擦除1字符），Tab 补齐/进度条用 \r 回行首重绘。
-// feedTerm 把这些控制字符真正作用到缓冲上，而不是原样显示成乱码。
-// 输入为 ansiSplit 的分段 [{text, css}]：净新增字符携带各自样式，供彩色增量渲染。
-
-function feedTerm(s, segs) {
-  let buf = s.termText;
-  const appended = [];                     // [{text, css}] 净新增段
-  let edited = false;
-  const pushCh = (ch, css) => {
-    const last = appended[appended.length - 1];
-    if (last && last.css === css) last.text += ch;
-    else appended.push({ text: ch, css });
-  };
-
-  const cutLine = () => {                  // \r：清除当前行（后续字符覆盖重写）
-    const nl = buf.lastIndexOf("\n");
-    if (buf.length > nl + 1) { buf = buf.slice(0, nl + 1); return true; }
-    return false;
-  };
-  const backOne = () => {                  // \b：删除当前行最后一个字符
-    const nl = buf.lastIndexOf("\n");
-    if (buf.length > nl + 1) { buf = buf.slice(0, -1); return true; }
-    return false;
-  };
-
-  for (const seg of segs) {
-    for (const ch of seg.text) {
-      if (s.pendingCR) {                   // 上一字符是 \r：\n 则普通换行，否则覆盖清行
-        s.pendingCR = false;
-        if (ch === "\n") { buf += "\n"; pushCh("\n", seg.css); continue; }
-        if (cutLine()) edited = true;
-      }
-      if (ch === "\b") {
-        if (backOne()) edited = true;
-      } else if (ch === "\r") {
-        s.pendingCR = true;                // 悬置到下一字符（可跨数据块）
-      } else if (ch === "\n" || ch === "\t" || (ch >= " " && ch !== "\x7f")) {
-        buf += ch;
-        pushCh(ch, seg.css);
-      }
-      // 其余 C0 控制字符（\x07 响铃、\x0b、\x0c、DEL 等）直接丢弃
-    }
-  }
-  s.termText = buf;
-  return { appended, edited };
-}
 
 listen("ssh-info", (e) => {
   const p = e.payload;
   // 有 id 且属于某会话：写入该会话缓冲；无 id：仅全局状态
   if (p.id != null) {
     const s = sessions.get(p.id);
-    if (s) {
-      const line = `\n[${p.time}] ${p.text}\n`;
-      s.termText += line;
-      if (activeId === s.id) appendTerm(line);
-    }
+    if (s && s.term) s.term.write(`\n[${p.time}] ${p.text}\n`);   // 信息行写入终端
   }
   if (p.level === "error" && p.id != null) {
     const s = sessions.get(p.id);
@@ -559,110 +342,146 @@ function renderSysbar(s) {
   bar.hidden = false;
 }
 
-// ---------------------------------------------------------------- 终端 DOM
+// ---------------------------------------------------------------- xterm.js 终端（完整 ANSI 渲染）
+// 每个会话一个 Terminal 实例：颜色/光标控制/全屏程序（vim/htop）完整支持。
+// 实例 DOM（s.termBox）可随窗格布局移动挂载；数据写入由 xterm 内部缓冲调度渲染。
 
-// ---------------------------------------------------------------- 关键词高亮（网络设备 CLI 风格）
-// 其他终端（SecureCRT 等）会把 error/enable/disable/info/debug/IP 地址等词着色。
-// 仅对服务器未下发样式的纯文本生效（不覆盖 ls --color 等服务端颜色）。
-// 组 1=红(错误/关闭) 组 2=绿(启用/成功) 组 3=黄(调试/警告) 组 4=蓝(信息) 组 5=青(IPv4)
-const KW_RE = /\b(error|failed|fail|failure|could|unable|invalid|cannot|denied|reject|disable|disabled|down|shutdown|no)\b|\b(enable|enabled|active|success|ok|up|permit|allow|accept|online|yes)\b|\b(debug|warning|warn)\b|\b(info)\b|(\b\d{1,3}(?:\.\d{1,3}){3}\b)/gi;
-const KW_COLORS = ["#cd3131", "#0dbc79", "#e5e510", "#3b8eea", "#29b8db"];
-function kwMatchColor(m) {
-  for (let g = 1; g <= 5; g++) {
-    if (m[g] !== undefined) return KW_COLORS[g - 1];
-  }
-  return KW_COLORS[4];
+const XTermCtor = window.Terminal;
+const FitAddonCtor = window.FitAddon && window.FitAddon.FitAddon;
+const XTERM_SCROLLBACK = 2000;   // 回滚行数上限（终端内存主要开销项）
+
+// 外观状态：由「终端外观」设置驱动；null = 跟随亮/暗主题默认值
+let termThemeOverride = null;    // { background, foreground }
+let termFontOverride = null;     // { fontFamily, fontSize }
+
+// 从 CSS 变量取当前亮/暗主题的终端默认色（外观弹窗预填 + xterm 主题兜底）
+function themeTermDefaults() {
+  let bg = "#141414", fg = "#d4d4d4";
+  try {
+    if (typeof getComputedStyle === "function") {
+      const cs = getComputedStyle(termContainer);
+      const toHex = (rgb) => {
+        const m = String(rgb).match(/rgba?\((\d+)[,\s]+(\d+)[,\s]+(\d+)/);
+        return m ? "#" + [1, 2, 3].map((i) => (+m[i]).toString(16).padStart(2, "0")).join("") : null;
+      };
+      const b = toHex(cs.backgroundColor), t = toHex(cs.color);
+      if (b) bg = b;
+      if (t) fg = t;
+    }
+  } catch { /* 桩环境无 getComputedStyle */ }
+  return { bg, fg };
 }
 
-// 输出缓冲：数据块先攒起来，按帧批量写入 DOM。
-// 直接拼 DOM 每次都要整段重排，数据洪流时 O(n²) 会卡死 UI
-// pendingSegs: [{text, css}]，css=null 时走纯文本节点
-let pendingSegs = [];
-let termFlushScheduled = false;
+function xtermTheme() {
+  const def = themeTermDefaults();
+  const bg = (termThemeOverride && termThemeOverride.background) || def.bg;
+  const fg = (termThemeOverride && termThemeOverride.foreground) || def.fg;
+  return { background: bg, foreground: fg, cursor: fg, selectionBackground: "rgba(128,128,128,0.35)" };
+}
 
-// 把段落渲染进 el（彩色 span / 关键词着色 / 纯文本节点），返回等价 html（供 termHtml 快照累积）
-function renderSegsInto(el, segs) {
-  let html = "";
-  const emitText = (t) => { el.appendChild(document.createTextNode(t)); html += esc(t); };
-  const emitKw = (t, color) => {
-    const kw = document.createElement("span");
-    kw.style.cssText = "color:" + color;
-    kw.textContent = t;
-    el.appendChild(kw);
-    html += `<span style="color:${color}">${esc(t)}</span>`;
-  };
-  for (const seg of segs) {
-    if (seg.css) {
-      const sp = document.createElement("span");
-      sp.style.cssText = seg.css;
-      sp.textContent = seg.text;
-      el.appendChild(sp);
-      html += `<span style="${seg.css}">${esc(seg.text)}</span>`;
+// 容器尺寸变化 → 重新适配行列数并同步远端 PTY
+const termRO = typeof ResizeObserver === "function"
+  ? new ResizeObserver((ents) => { for (const en of ents) { const s = en.target.__sess; if (s) fitTerm(s); } })
+  : null;
+
+// 为会话创建 xterm Terminal 并打开到其挂载容器（首次显示/首条数据前调用）
+function ensureTerm(s) {
+  if (s.term) return s.term;
+  const box = document.createElement("div");
+  box.className = "xterm-box";
+  box.__sess = s;
+  if (!XTermCtor) {
+    // xterm 资源加载失败时的保底占位（正常嵌入构建不会走到）
+    box.textContent = "[终端组件未加载]";
+    s.term = { write() {}, getSelection() { return ""; }, paste() {}, focus() {}, clear() {}, options: {}, cols: 80, rows: 24 };
+    s.termBox = box;
+    return s.term;
+  }
+  const t = new XTermCtor({
+    theme: xtermTheme(),
+    fontFamily: (termFontOverride && termFontOverride.fontFamily) || "Consolas, 'Courier New', monospace",
+    fontSize: (termFontOverride && termFontOverride.fontSize) || 13,
+    cursorBlink: true,
+    cursorStyle: "bar",              // 竖线光标（xterm 原生渲染，替代旧的 caret span）
+    scrollback: XTERM_SCROLLBACK,
+    convertEol: false,               // PTY 输出本就是 \r\n，不做转换
+  });
+  if (FitAddonCtor) {
+    s.fit = new FitAddonCtor();
+    t.loadAddon(s.fit);
+  }
+  t.open(box);
+  if (s.welcome) t.write(s.welcome);
+  // 键盘拦截：Ctrl+C 复制所选（无选中则放行发 ^C）、Ctrl+V 走后端剪贴板粘贴；其余交给 xterm
+  t.attachCustomKeyEventHandler((ev) => {
+    if (ev.type !== "keydown") return true;
+    const k = ev.key.toLowerCase();
+    if (ev.ctrlKey && !ev.altKey && !ev.metaKey && k === "c") {
+      const sel = t.getSelection();
+      if (sel) { clipWrite(sel).catch(() => {}); return false; }
+      return true;
+    }
+    if (ev.ctrlKey && !ev.altKey && !ev.metaKey && k === "v") {
+      ev.preventDefault();
+      clipRead().then((txt) => { if (txt) t.paste(txt.replace(/\r?\n/g, "\r")); }).catch(() => {});
+      return false;
+    }
+    return true;
+  });
+  // 用户输入统一入口：xterm 把按键/粘贴/IME 文本转成标准终端序列后回调
+  t.onData((data) => {
+    if (data === "\r") detectCdFollow(s);   // 回车：先解析 cd 跟随（不向 shell 注入命令）
+    sendInput(data);
+  });
+  // 右键：有选中 → 复制；无选中 → 粘贴（MobaXterm 风格）
+  box.addEventListener("contextmenu", (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    const sel = t.getSelection();
+    if (sel) {
+      clipWrite(sel).catch(() => {});
     } else {
-      // 纯文本段：按网络 CLI 关键词拆分着色（error/enable/no/IP 地址等）
-      KW_RE.lastIndex = 0;
-      let last = 0, m;
-      while ((m = KW_RE.exec(seg.text)) !== null) {
-        if (m.index > last) emitText(seg.text.slice(last, m.index));
-        emitKw(m[0], kwMatchColor(m));
-        last = m.index + m[0].length;
-      }
-      if (last < seg.text.length) emitText(seg.text.slice(last));
+      clipRead().then((txt) => { if (txt) t.paste(txt.replace(/\r?\n/g, "\r")); }).catch(() => {});
+    }
+    t.focus();
+  });
+  if (termRO) termRO.observe(box);
+  s.term = t;
+  s.termBox = box;
+  return t;
+}
+
+// 把会话终端挂载到指定容器（移动 = reparent；xterm 的 DOM 渲染器支持搬移）
+// 共享容器（焦点窗格的 #term-container）同一时刻只保留一个会话的终端，
+// 挂载前清掉其他会话残留的终端盒，避免切标签时画面叠加
+function mountTerm(s, container) {
+  if (!s || !container) return;
+  ensureTerm(s);
+  for (const c of [...container.children]) {
+    if (c !== s.termBox && String(c.className || "").includes("xterm-box")) {
+      container.removeChild(c);
     }
   }
-  return html;
+  if (s.termBox.parentElement !== container) container.appendChild(s.termBox);
+  fitTerm(s);
 }
 
-function flushTerm() {
-  termFlushScheduled = false;
-  if (!pendingSegs.length) return;
-  const segs = pendingSegs;
-  pendingSegs = [];
-  const nearBottom = term.scrollTop + term.clientHeight >= term.scrollHeight - 60;
-  const html = renderSegsInto(term, segs);
-  for (const seg of segs) termCharCount += seg.text.length;
-  // 会话彩色历史快照（切换标签 / 恢复显示用；超限/截断时退化为纯文本）
-  const s = sessions.get(activeId);
-  if (s) {
-    s.termHtml = (s.termHtml || "") + html;
-    if (s.termHtml.length > TERM_HTML_MAX) s.termHtml = "";
-  }
-  if (termCharCount > TERM_TXT_MAX) {
-    termCharCount = trimElNodes(term, termCharCount);
-    if (s) s.termHtml = "";
-  }
-  mountCaret();   // 光标保持在内容末尾
-  if (nearBottom) term.scrollTop = term.scrollHeight;
-}
-
-// 逐节点移除 el 最旧内容到 keepChars：避免 textContent 序列化整棵 DOM 的大字符串
-// （数据洪水时反复全 DOM 序列化是渲染进程内存暴涨主因之一）；保留较新内容的彩色 span
-function trimElNodes(el, count) {
-  let removed = 0;
-  while (count - removed > TERM_TXT_KEEP) {
-    const n = el.firstChild;
-    if (!n) break;
-    removed += (n.textContent || "").length;
-    n.remove();
-  }
-  return count - removed;
-}
-
-function appendTermDom(segs) {
-  for (const seg of segs) pendingSegs.push(seg);
-  if (!termFlushScheduled) {
-    termFlushScheduled = true;
-    if (typeof requestAnimationFrame === "function") {
-      requestAnimationFrame(flushTerm);
-    } else {
-      setTimeout(flushTerm, 16);
-    }
+// 按容器尺寸适配行列数，变化时通知远端（SSH window_change / ConPTY resize；串口无 PTY 忽略）
+function fitTerm(s) {
+  if (!s || !s.term || !s.termBox || !s.termBox.isConnected) return;
+  if (s.fit) { try { s.fit.fit(); } catch (_) {} }
+  const c = s.term.cols, r = s.term.rows;
+  if (c > 0 && r > 0 && (c !== s.sentCols || r !== s.sentRows)) {
+    s.sentCols = c;
+    s.sentRows = r;
+    invoke("ssh_resize", { id: s.id, cols: c, rows: r }).catch(() => {});
   }
 }
 
-// 纯文本便捷入口（提示行等无颜色内容）
+// 纯文本提示写入（信息行/错误提示等，作用于当前激活会话）
 function appendTerm(text) {
-  appendTermDom([{ text, css: null }]);
+  const s = curSession();
+  if (s && s.term) s.term.write(text);
 }
 
 // ---------------------------------------------------------------- 多窗格布局（视图菜单：单/双/四窗格）
@@ -713,7 +532,8 @@ if (broadcastBtn) broadcastBtn.onclick = () => {
   localStorage.setItem("pane_broadcast", broadcastOn ? "1" : "0");
   updateBroadcastBtn();
   renderPanes();   // 刷新各窗格标题的 ⟪同步⟫ 徽标
-  term.focus();
+  const sa = curSession();
+  if (sa && sa.term) sa.term.focus();
 };
 
 function refillPanes() {
@@ -754,24 +574,9 @@ function syncPaneSlots(id) {
 
 function focusPane(i) {
   if (i === paneFocus) return;
-  flushTerm();
   paneFocus = i;
   const sid = paneSlots[i];
   activateTab(typeof sid === "number" ? sid : "home");
-}
-
-// 找到第 idx 个窗格的只读终端视图元素（children 遍历，避免依赖 querySelector 子树）
-function paneViewEl(idx) {
-  const pane = $("pane-grid").children[idx];
-  if (!pane) return null;
-  for (const c of pane.children) {
-    if (String(c.className || "").includes("pane-body")) {
-      for (const d of c.children) {
-        if (String(d.className || "").includes("term-pane-view")) return d;
-      }
-    }
-  }
-  return null;
 }
 
 function renderPanes() {
@@ -819,23 +624,18 @@ function renderPanes() {
     const body = document.createElement("div");
     body.className = "pane-body";
     if (i === paneFocus && s) {
-      // 焦点窗格：移入真实终端面板（含输入/选中/右键等全部交互）
+      // 焦点窗格：移入真实终端面板，并把该会话的 xterm 终端挂进共享容器
       body.appendChild(tp);
       tp.hidden = false;
       placedTp = true;
+      mountTerm(s, termContainer);
       if (paneMode > 1) {
         // 多窗格模式：终端面板自己的标题条隐藏，按钮移到窗格头
         if (headBtns && headBtns.parentElement !== head) head.appendChild(headBtns);
       }
     } else if (s) {
-      // 非焦点窗格：只读终端视图（后台数据持续写入）
-      const view = document.createElement("pre");
-      view.className = "term-pane-view";
-      if (s.termHtml) view.innerHTML = s.termHtml;
-      else view.textContent = s.termText;
-      s.viewChars = s.termText.length;   // 视图字符计数（洪水截断用）
-      view.scrollTop = view.scrollHeight;
-      body.appendChild(view);
+      // 非焦点窗格：直接挂载该会话自己的 xterm 终端（数据持续写入其内部缓冲）
+      mountTerm(s, body);
     } else {
       // 首页占位窗格：点击进首页；未显示的溢出会话可点选换入
       const ph = document.createElement("div");
@@ -965,7 +765,6 @@ function renderTabs() {
 }
 
 function activateTab(id) {
-  flushTerm(); // 先把未刷新的输出写进旧会话的 DOM，避免切 tab 后串台
   activeId = id;
   const s = typeof id === "number" ? sessions.get(id) : null;
   $("home-page").hidden = id !== "home";
@@ -973,12 +772,7 @@ function activateTab(id) {
   if (paneMode > 1) syncPaneSlots(id);
   else { paneSlots = [typeof id === "number" ? id : "home"]; paneFocus = 0; }
   if (s) {
-    // 有彩色历史快照则恢复彩色渲染，否则回退纯文本
-    if (s.termHtml) { term.innerHTML = s.termHtml; }
-    else { term.textContent = s.termText; }
-    termCharCount = s.termText.length;
-    mountCaret();   // innerHTML/textContent 赋值会清掉光标，重新挂载
-    term.scrollTop = term.scrollHeight;
+    ensureTerm(s);   // 首次激活时创建 xterm 实例（挂载由 renderPanes 完成）
     sftpPathInput.value = s.curPath;
     renderList(s.entries);
     renderSftpTime(s);   // 切回标签时恢复该会话的目录最后获取时间
@@ -989,13 +783,14 @@ function activateTab(id) {
     } else {
       renderSysbar(s);   // 切回标签时按该会话的最新采样渲染状态条
     }
-    setTimeout(() => term.focus(), 50);
   } else {
     $("sysbar").hidden = true;
     renderSftpTime(null);   // 首页无目录时间
   }
   renderTabs();
   renderPanes();
+  // 挂载完成后适配尺寸并聚焦（等一帧让布局生效）
+  if (s && s.term) setTimeout(() => { fitTerm(s); s.term.focus(); }, 50);
   showStatus();
 }
 
@@ -1023,9 +818,8 @@ async function createSession(params) {
   const s = {
     id,
     desc,
-    termText: `=== 已连接 ${desc} (会话 #${id}) ===\n`,
-    termHtml: "",
-    ansi: newAnsiState(),
+    welcome: `=== 已连接 ${desc} (会话 #${id}) ===\n`,
+    logText: "",
     dec: new TextDecoder("utf-8", { fatal: false }),
     curPath: "/",
     entries: [],
@@ -1033,6 +827,7 @@ async function createSession(params) {
     closed: false,
   };
   sessions.set(id, s);
+  ensureTerm(s);   // 立即创建终端实例：输出可能先于用户查看到达
   saveHistory(params);
   renderTabs();
   renderHistory();
@@ -1060,9 +855,8 @@ async function createLocalSession(kind) {
     id,
     desc: name,
     local: true, // 本地会话：无 SFTP / 状态监视 / cd 跟随
-    termText: `=== 本地 ${name} (会话 #${id}) ===\n`,
-    termHtml: "",
-    ansi: newAnsiState(),
+    welcome: `=== 本地 ${name} (会话 #${id}) ===\n`,
+    logText: "",
     dec: new TextDecoder("utf-8", { fatal: false }),
     curPath: "/",
     entries: [],
@@ -1070,6 +864,7 @@ async function createLocalSession(kind) {
     closed: false,
   };
   sessions.set(id, s);
+  ensureTerm(s);
   renderTabs();
   activateTab(id);
   return id;
@@ -1094,9 +889,8 @@ async function createSerialSession(p) {
     id,
     desc,
     serial: true, // 串口会话：无 SFTP / 状态监视 / cd 跟随 / 自动刷新
-    termText: `=== 串口 ${p.com}@${p.baud} ${p.dataBits}${p.parity === "odd" ? "O" : p.parity === "even" ? "E" : "N"}${p.stopBits} (会话 #${id}) ===\n`,
-    termHtml: "",
-    ansi: newAnsiState(),
+    welcome: `=== 串口 ${p.com}@${p.baud} ${p.dataBits}${p.parity === "odd" ? "O" : p.parity === "even" ? "E" : "N"}${p.stopBits} (会话 #${id}) ===\n`,
+    logText: "",
     dec: new TextDecoder("utf-8", { fatal: false }),
     curPath: "/",
     entries: [],
@@ -1115,6 +909,11 @@ function closeSession(id) {
   const s = sessions.get(id);
   if (s && !s.closed) {
     invoke("ssh_disconnect", { id }).catch(() => {});
+  }
+  if (s) {
+    // 释放 xterm 实例与其 DOM（否则已关会话的终端容器滞留在共享容器里，且占内存）
+    if (s.term && s.term.dispose) { try { s.term.dispose(); } catch (_) {} }
+    if (s.termBox && s.termBox.parentElement) s.termBox.parentElement.removeChild(s.termBox);
   }
   sessions.delete(id);
   // 多窗格模式：剩余连接顺序压实到窗格里（如 4 窗格关掉 2 号，3/4 号前移），腾出的窗格显示首页
@@ -1559,126 +1358,12 @@ async function sendInput(text) {
   }
 }
 
-// ---------------------------------------------------------------- 终端窗口直接键入
-// 真实终端模式：字符直接发往 PTY，由服务器回显；本地不维护行缓冲。
-
-function keyToBytes(ev) {
-  // Ctrl 组合键 → 控制字符（Ctrl+C=\x03、Ctrl+D=\x04、Ctrl+L=\x0c、Ctrl+A..Z）
-  if (ev.ctrlKey && !ev.altKey && !ev.metaKey) {
-    if (ev.key.length === 1) {
-      const c = ev.key.toUpperCase().charCodeAt(0);
-      if (c >= 64 && c <= 95) return String.fromCharCode(c & 0x1f);
-    }
-    return null;
-  }
-  if (ev.altKey || ev.metaKey) return null; // 系统组合键放行
-  switch (ev.key) {
-    case "Enter":     return "\r";
-    case "Backspace": return "\x7f";
-    case "Tab":       return "\t";
-    case "Escape":    return "\x1b";
-    case "ArrowUp":   return "\x1b[A";
-    case "ArrowDown": return "\x1b[B";
-    case "ArrowRight": return "\x1b[C";
-    case "ArrowLeft": return "\x1b[D";
-    case "Home":      return "\x1b[H";
-    case "End":       return "\x1b[F";
-    case "Delete":    return "\x1b[3~";
-    case "Insert":    return "\x1b[2~";
-    case "PageUp":    return "\x1b[5~";
-    case "PageDown":  return "\x1b[6~";
-  }
-  if (ev.key.length === 1) return ev.key;
-  return null;
-}
-
-term.addEventListener("keydown", (ev) => {
-  if (activeId === "home") return;
-  const s = sessions.get(activeId);
-  if (!s || s.closed) return;
-  if (ev.isComposing || ev.keyCode === 229) return; // 输入法组合中，等 compositionend
-  // Ctrl+C：终端有选中内容时优先复制，否则发送 ^C 中断
-  if (ev.ctrlKey && ev.key.toLowerCase() === "c" && String(window.getSelection() || "")) {
-    ev.preventDefault();
-    document.execCommand("copy");
-    return;
-  }
-  // Ctrl+V：粘贴剪贴板（多行文本换行转 \r）；走后端 arboard，避免 WebView2 权限弹窗
-  if (ev.ctrlKey && ev.key.toLowerCase() === "v") {
-    ev.preventDefault();
-    clipRead().then((t) => {
-      if (t) sendInput(t.replace(/\r?\n/g, "\r"));
-    }).catch(() => {});
-    return;
-  }
-  const data = keyToBytes(ev);
-  if (data === null) return;
-  ev.preventDefault();
-  // 本地镜像输入行（仅用于 cd → SFTP 自动跟随探测）
-  if (ev.key === "Enter") {
-    const exact = shellExact;   // 取重置前的镜像可信度（Tab 补齐/历史/组合键后为 false）
-    const line = shellBuf.trim();
-    shellBuf = ""; shellExact = true;
-    if (!s.local && !s.serial && sftpFollowOn()) {
-      // shellExact=true：本地按键镜像可信；否则从屏幕镜像末行还原真实命令行 ——
-      // feedTerm 已处理 \r 覆盖重绘与 \b 退格，Tab 补齐的回显会真实写入屏幕镜像，
-      // 末行即用户所见命令行（含补齐结果），剥离提示符后解析（解析不了就放弃，不猜测）
-      const probe = exact ? line : stripPrompt(((s.termText || "").split("\n").pop()) || "");
-      if (probe && isCdCmd(probe)) {
-        // SFTP 自动跟随：前端直接解析 cd 目标（无感跟随），不向 shell 注入任何探测命令
-        const cd = resolveCdPath(probe, s.curPath || "/");
-        if (cd) {
-          sendInput(data);   // 先把回车发出去，再异步跟随
-          if (cd.startsWith("~")) {
-            const sub = cd === "~" ? "" : cd.slice(1);   // "~" 或 "~/x" 的子路径部分
-            invoke("sftp_home", { id: s.id })
-              .then((home) => followSftpTo(s, home.replace(/\/+$/, "") + sub, true))
-              .catch(() => {});
-          } else {
-            followSftpTo(s, cd, true);
-          }
-          return;
-        }
-      }
-    }
-    sendInput(data);
-    return;
-  }
-  if (ev.ctrlKey || ev.altKey || ev.metaKey) { shellExact = false; }
-  else if (ev.key === "Backspace") { if (shellExact) shellBuf = shellBuf.slice(0, -1); }
-  else if (["Tab","ArrowUp","ArrowDown","ArrowLeft","ArrowRight","Home","End","Delete","Insert","PageUp","PageDown"].includes(ev.key)) { shellExact = false; }
-  else if (ev.key.length === 1) shellBuf += ev.key;
-  sendInput(data);
-});
-
-// 右键：有选中内容 → 复制所选；无选中 → 粘贴剪贴板到终端（MobaXterm 风格）。
-// 读写都走后端 arboard，绕过 WebView2 navigator.clipboard 的权限询问弹窗
-term.addEventListener("contextmenu", (ev) => {
-  ev.preventDefault();
-  ev.stopPropagation();
-  if (activeId === "home") return;
-  const selText = String(window.getSelection() || "");
-  if (selText) {
-    clipWrite(selText).catch(() => {});
-  } else {
-    clipRead().then((t) => {
-      if (t) sendInput(t.replace(/\r?\n/g, "\r"));
-    }).catch(() => {});
-  }
-  term.focus();
-});
-
 // ---------------------------------------------------------------- 终端 cd → SFTP 自动跟随
 // 「自动切换」勾选后：回车提交命令时前端静态解析 cd 目标 → SFTP 无感跟随，
 // 不向 shell 注入任何探测命令。
-// 命令行来源两级：
-//   1. shellExact=true：本地按键镜像 shellBuf（逐键累计，与真实输入行一致）
-//   2. shellExact=false（Tab 补齐/方向键历史/组合键）：镜像脱节 → 从屏幕镜像
-//      s.termText 末行剥离提示符还原真实命令行（feedTerm 已处理 \r 覆盖与 \b 退格，
-//      Tab 补齐回显会真实写入）；还原不出 cd 命令则放弃本次跟随，不猜测。
-
-let shellBuf = "";
-let shellExact = true;        // 镜像是否与真实输入行一致
+// 命令行来源：xterm 屏幕缓冲光标所在行（Tab 补齐/方向键历史/IME 输入的回显
+// 都已完整写入缓冲，即用户所见真实命令行），剥离提示符后解析；
+// 解析不出 cd 目标则放弃本次跟随，不猜测。
 
 function sftpFollowOn() { return $("ck-follow").checked; }
 
@@ -1686,10 +1371,17 @@ function isCdCmd(line) {
   return /^cd(\s|$)/.test(line) && !/[&|;\\]$/.test(line);
 }
 
-// 从屏幕镜像的输入行剥离提示符（prompt），还原真实命令行：
+// 从 xterm 屏幕缓冲读取光标所在行的完整文本（translateToString 去掉行尾空白）
+function termCursorLine(s) {
+  const b = s.term && s.term.buffer && s.term.buffer.active;
+  if (!b || !b.getLine) return "";
+  const ln = b.getLine(b.baseY + b.cursorY);
+  return ln ? ln.translateToString(true) : "";
+}
+
+// 从屏幕行剥离提示符（prompt），还原真实命令行：
 // 提示符以 [#$>%] 结尾（bash "user@h:~# "、zsh "host% "、"> " 等），
-// 取首个分隔符之后的内容。命令本身含 $/# 时因提示符分隔符出现在更早位置，
-// 仍能正确剥离；找不到分隔符返回空串（放弃跟随）。
+// 取首个分隔符之后的内容。找不到分隔符返回空串（放弃跟随）。
 function stripPrompt(line) {
   const i = line.search(/[#$>%]/);
   return i === -1 ? "" : line.slice(i + 1).trim();
@@ -1718,6 +1410,23 @@ function resolveCdPath(line, curPath) {
   return "/" + out.join("/");
 }
 
+// 回车时探测 cd（xterm onData "\r" 时调用）：解析成功则异步切换 SFTP 目录
+function detectCdFollow(s) {
+  if (s.local || s.serial || !sftpFollowOn()) return;
+  const probe = stripPrompt(termCursorLine(s));
+  if (!probe || !isCdCmd(probe)) return;
+  const cd = resolveCdPath(probe, s.curPath || "/");
+  if (!cd) return;
+  if (cd.startsWith("~")) {
+    const sub = cd === "~" ? "" : cd.slice(1);   // "~" 或 "~/x" 的子路径部分
+    invoke("sftp_home", { id: s.id })
+      .then((home) => followSftpTo(s, home.replace(/\/+$/, "") + sub, true))
+      .catch(() => {});
+  } else {
+    followSftpTo(s, cd, true);
+  }
+}
+
 async function followSftpTo(s, path, quiet) {
   if (!sftpFollowOn() || s.closed) return;
   const norm = path === "/" ? "/" : path.replace(/\/+$/, "");
@@ -1725,29 +1434,9 @@ async function followSftpTo(s, path, quiet) {
   await loadDir(norm, s, quiet);   // 后台会话也跟随；DOM 刷新仅限当前激活会话
 }
 
-// 中文输入法：组合完成后发送最终文本
-term.addEventListener("compositionend", (ev) => {
-  if (ev.data && activeId !== "home") {
-    shellBuf += ev.data;   // IME 组合输入也计入镜像，保证 cd 跟随解析到完整命令行
-    sendInput(ev.data);
-  }
-});
-
-// 粘贴事件（右键粘贴）：换行转 \r
-term.addEventListener("paste", (ev) => {
-  ev.preventDefault();
-  const t = ev.clipboardData && ev.clipboardData.getData("text");
-  if (t && activeId !== "home") sendInput(t.replace(/\r?\n/g, "\r"));
-});
-
-// 点击终端聚焦（选中了文字时不抢焦点，便于复制）
-term.addEventListener("mouseup", () => {
-  if (!String(window.getSelection() || "")) term.focus();
-});
-
 $("btn-clear").onclick = () => {
   const s = sessions.get(activeId);
-  if (s) { s.termText = ""; s.termHtml = ""; pendingSegs = []; term.textContent = ""; termCharCount = 0; mountCaret(); }
+  if (s && s.term) s.term.clear();   // xterm 清屏（保留当前提示符行）
 };
 
 $("btn-savelog").onclick = async () => {
@@ -1759,7 +1448,7 @@ $("btn-savelog").onclick = async () => {
   });
   if (!path) return;
   try {
-    await invoke("save_text_file", { path, content: s.termText });
+    await invoke("save_text_file", { path, content: s.logText || "" });
     appendTerm(`\n[日志已保存] ${path}\n`);
   } catch (e) {
     uiAlert("保存失败", String(e));
@@ -2154,7 +1843,8 @@ function cmdLabel(c) { return c.remark || c.cmd; }
 // 走 sendInput：同步输入开启时快捷命令也会广播到其他窗格会话
 function runCmd(c) {
   sendInput(c.cmd + (c.auto !== false ? "\n" : ""));
-  term.focus();
+  const sa = curSession();
+  if (sa && sa.term) sa.term.focus();
 }
 
 // ---------------------------------------------------------------- 批量执行：按分组顺序执行，每条命令执行后等待其配置的间隔
@@ -2585,43 +2275,33 @@ function loadTermAppearance() {
     return a && typeof a === "object" ? a : null;
   } catch { return null; }
 }
-// a.on 为假 → 清掉元素级变量，回归亮/暗主题默认色
+// a.on 为假 → 清空覆盖，回归亮/暗主题默认色；已存在的终端实时应用
 function applyTermAppearance(a) {
-  const term = $("term");
   if (a && a.on) {
-    term.style.setProperty("--term-bg", a.bg || "#141414");
-    term.style.setProperty("--term-text", a.fg || "#d4d4d4");
     const f = TERM_FONT_LIST.find((x) => x[0] === a.font);
-    term.style.setProperty("--term-font", f ? f[1] : "Consolas, 'Courier New', monospace");
-    const sz = Math.min(30, Math.max(9, parseInt(a.size, 10) || 13));
-    term.style.setProperty("--term-size", sz + "px");
+    termFontOverride = {
+      fontFamily: f ? f[1] : "Consolas, 'Courier New', monospace",
+      fontSize: Math.min(30, Math.max(9, parseInt(a.size, 10) || 13)),
+    };
+    termThemeOverride = { background: a.bg || "#141414", foreground: a.fg || "#d4d4d4" };
   } else {
-    for (const k of ["--term-bg", "--term-text", "--term-font", "--term-size"]) {
-      term.style.removeProperty(k);
+    termFontOverride = null;
+    termThemeOverride = null;
+  }
+  for (const s of sessions.values()) {
+    if (!s.term) continue;
+    s.term.options.theme = xtermTheme();
+    if (termFontOverride) {
+      s.term.options.fontFamily = termFontOverride.fontFamily;
+      s.term.options.fontSize = termFontOverride.fontSize;
     }
+    fitTerm(s);
   }
 }
 // 颜色输入框合法性兜底
 function readTermColor(el, fallback) {
   const v = String(el.value || "").trim();
   return /^#[0-9a-fA-F]{6}$/.test(v) ? v : fallback;
-}
-// 首次打开时预填当前主题的终端色（仅亮/暗两种默认值）
-function themeTermDefaults() {
-  let bg = "#141414", fg = "#d4d4d4";
-  try {
-    if (typeof getComputedStyle === "function") {
-      const cs = getComputedStyle($("term"));
-      const toHex = (rgb) => {
-        const m = String(rgb).match(/rgba?\((\d+)[,\s]+(\d+)[,\s]+(\d+)/);
-        return m ? "#" + [1, 2, 3].map((i) => (+m[i]).toString(16).padStart(2, "0")).join("") : null;
-      };
-      const b = toHex(cs.backgroundColor), t = toHex(cs.color);
-      if (b) bg = b;
-      if (t) fg = t;
-    }
-  } catch { /* 桩环境无 getComputedStyle */ }
-  return { bg, fg };
 }
 // 启动时应用已保存的终端外观
 applyTermAppearance(loadTermAppearance());
