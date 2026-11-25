@@ -3,16 +3,36 @@
 // 本文件只做命令注册与通用工具命令。前端 ui/ 纯 HTML/JS。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// tauri 2 宏在 rustc 2024 兼容 lint 下会触发 never type fallback deny，此为已知上游问题
+#![allow(dependency_on_unit_never_type_fallback)]
 
 mod local;
 mod mon;
 mod sftp;
+mod secret;
 mod serial;
 mod ssh;
+mod tools;
+mod crypto;
+mod datafmt;
+mod hexedit;
+mod nettool;
 
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, Manager, State};
+
+// 工具扩展命令（加密/数据格式/HEX/网络工具）
+use crypto::{
+    crypto_aes_decrypt, crypto_aes_decrypt_file, crypto_aes_encrypt, crypto_aes_encrypt_file,
+    crypto_b64_decode, crypto_b64_decode_file, crypto_b64_encode, crypto_b64_encode_file,
+    crypto_hash_file, crypto_hash_text, crypto_rsa_decrypt, crypto_rsa_decrypt_file,
+    crypto_rsa_encrypt, crypto_rsa_encrypt_file, crypto_rsa_keygen, crypto_rsa_sign,
+    crypto_rsa_sign_file, crypto_rsa_verify, crypto_rsa_verify_file,
+};
+use datafmt::data_fmt;
+use hexedit::{hex_append_bytes, hex_read_page, hex_write_batch, hex_write_bytes};
+use nettool::{net_barcode_svg, net_dns_resolve, net_ip_query, net_qrcode_png, net_qrcode_svg};
 
 // ---------------------------------------------------------------- 通用命令
 
@@ -85,6 +105,57 @@ fn pick_files(title: Option<String>) -> Result<Vec<String>, String> {
         .unwrap_or_default())
 }
 
+// ---------------------------------------------------------------- 拖放桥接窗口
+// 主窗口 dragDropEnabled:false（保 HTML5 拖动），但该模式拿不到拖入文件真实路径。
+// 桥接窗口（drop-bridge，常驻屏幕外、dragDropEnabled:true）负责接收系统 drop：
+// 检测到文件拖入 → cover 移到主窗口上方；drop/取消 → 转发路径并归位屏幕外。
+
+#[tauri::command]
+fn drop_bridge_cover(app: AppHandle) -> Result<(), String> {
+    let main = app.get_webview_window("main").ok_or("主窗口不存在")?;
+    let bridge = app.get_webview_window("drop-bridge").ok_or("桥接窗口不存在")?;
+    let pos = main.outer_position().map_err(|e| e.to_string())?;
+    let size = main.outer_size().map_err(|e| e.to_string())?;
+    bridge
+        .set_position(tauri::PhysicalPosition::new(pos.x, pos.y))
+        .map_err(|e| e.to_string())?;
+    bridge
+        .set_size(tauri::PhysicalSize::new(size.width, size.height))
+        .map_err(|e| e.to_string())?;
+    // 仅在接管拖放期间置顶 + 接收鼠标事件（否则 transparent 窗口会穿透，收不到 drop）
+    let _ = bridge.set_always_on_top(true);
+    let _ = bridge.set_ignore_cursor_events(false);
+    Ok(())
+}
+
+#[tauri::command]
+fn drop_bridge_park(app: AppHandle) {
+    if let Some(bridge) = app.get_webview_window("drop-bridge") {
+        let _ = bridge.set_always_on_top(false);
+        let _ = bridge.set_position(tauri::PhysicalPosition::new(-10000, -10000));
+        // 归位后立即恢复鼠标穿透：即使位置计算有偏差，也不会截获主窗口外的右键
+        let _ = bridge.set_ignore_cursor_events(true);
+    }
+    // 拖放结束后把焦点还给主窗口，避免界面处于“未选中”状态
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.set_focus();
+    }
+}
+
+/// 桥接页转发：drop → 广播真实路径；离开/取消 → 广播复位。事件处理后桥接窗口归位
+#[tauri::command]
+fn drop_bridge_event(app: AppHandle, paths: Option<Vec<String>>, kind: Option<String>) {
+    match paths {
+        Some(list) if !list.is_empty() => {
+            let _ = app.emit("drop-paths", list);
+        }
+        _ => {
+            let _ = app.emit("drop-cancel", kind.unwrap_or_default());
+        }
+    }
+    drop_bridge_park(app.clone());
+}
+
 // ---------------------------------------------------------------- SSH 命令
 
 #[derive(Deserialize)]
@@ -98,6 +169,7 @@ pub struct SshConnectParams {
     key_path: Option<String>,
     key_pass: Option<String>,
     term: Option<String>, // 终端类型（TERM），缺省 xterm-256color
+    expected_fp: Option<String>, // 期望的服务器主机指纹（SHA256:xxx），首次连接为 None
 }
 
 /// 建立新连接，返回会话 id（多会话并存）。
@@ -108,10 +180,13 @@ async fn ssh_connect(
     state: State<'_, ssh::SshState>,
     params: SshConnectParams,
 ) -> Result<u32, String> {
+    // 凭据先取出（无感保存用），构造 ConnectParams 时再消费
+    let pw = params.password.clone().filter(|s| !s.is_empty());
+    let kp = params.key_pass.clone().filter(|s| !s.is_empty());
     let p = ssh::ConnectParams {
-        host: params.host,
+        host: params.host.clone(),
         port: params.port,
-        username: params.username,
+        username: params.username.clone(),
         auth: params.auth,
         password: params.password.unwrap_or_default(),
         key_path: params.key_path.unwrap_or_default(),
@@ -120,8 +195,39 @@ async fn ssh_connect(
             let t = params.term.unwrap_or_default();
             if t.is_empty() { "xterm-256color".to_string() } else { t }
         },
+        expected_fp: params.expected_fp,
     };
-    ssh::connect(app, &state, p).await
+    let sid = ssh::connect(app, &state, p).await?;
+    // 连接成功 → 无感保存凭据到系统凭据管理器（覆盖旧值；失败不影响已建立的连接）
+    if let Some(pw) = pw {
+        let _ = secret::save(&secret::cred_id("ssh", &params.host, params.port, &params.username, "pw"), &pw);
+    }
+    if let Some(kp) = kp {
+        let _ = secret::save(&secret::cred_id("ssh", &params.host, params.port, &params.username, "kp"), &kp);
+    }
+    Ok(sid)
+}
+
+/// 读取已保存的凭据（点历史连接时静默回填表单）；不存在返回 null
+#[tauri::command]
+fn secret_load(kind: String, host: String, port: u16, username: String, slot: String) -> Option<String> {
+    secret::load(&secret::cred_id(&kind, &host, port, &username, &slot))
+}
+
+/// 删除已保存的凭据（删除历史连接时同步清理）
+#[tauri::command]
+fn secret_delete(kind: String, host: String, port: u16, username: String, slot: String) -> bool {
+    secret::delete(&secret::cred_id(&kind, &host, port, &username, &slot))
+}
+
+/// 探测服务器主机指纹（首次连接前向用户展示，防中间人攻击）
+#[tauri::command]
+async fn ssh_probe_fingerprint(
+    state: State<'_, ssh::SshState>,
+    host: String,
+    port: u16,
+) -> Result<String, String> {
+    ssh::probe_fingerprint(&state, host, port).await
 }
 
 #[tauri::command]
@@ -264,6 +370,11 @@ async fn sftp_download(
     sftp::download(app, &state, id, remote_path, local_path).await
 }
 
+#[tauri::command]
+fn sftp_transfer_cancel(id: u32) {
+    sftp::transfer_cancel(id);
+}
+
 // ---------------------------------------------------------------- WebView2Loader.dll 自动迁移
 // （沿用串口工具版本：exe 同目录的 dll 迁移到 System32 后单文件化运行）
 
@@ -345,6 +456,34 @@ fn main() {
     relocate_webview2_loader();
     tauri::Builder::default()
         .manage(ssh::SshState::default())
+        .manage(tools::ToolManager::default())
+        .setup(|app| {
+            // 桥接窗口平时鼠标穿透：即使意外暴露在主窗口之外，也不会截获点击/右键
+            // （否则右键会弹出 WebView2 默认菜单，而不是桌面/主窗口的菜单）
+            if let Some(bridge) = app.get_webview_window("drop-bridge") {
+                let _ = bridge.set_ignore_cursor_events(true);
+            }
+            Ok(())
+        })
+        // 主窗口关闭：按父子顺序销毁两个 WebView 窗口后再退出。
+        // 直接 app.exit(0) 会让 WebView2 子窗口来不及注销 Chrome_WidgetWin_0 窗口类，
+        // 关闭时输出 "Failed to unregister class Chrome_WidgetWin_0. Error = 1412"。
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { .. } = event {
+                    let app = window.app_handle().clone();
+                    if let Some(bridge) = app.get_webview_window("drop-bridge") {
+                        let _ = bridge.destroy();   // 先销毁桥接窗口（不能 close，避免递归触发关闭事件）
+                    }
+                    let _ = window.destroy();       // 再销毁主窗口，让事件循环自然收尾
+                    // 兜底：若后台任务仍挂住事件循环，短暂等待后强制退出，避免 cargo run 不结束
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                        app.exit(0);
+                    });
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             app_version,
             clipboard_read,
@@ -369,8 +508,55 @@ fn main() {
             sftp_rename,
             sftp_upload,
             sftp_download,
+            sftp_transfer_cancel,
+            ssh_probe_fingerprint,
+            secret_load,
+            secret_delete,
             sysmon_start,
             sysmon_stop,
+            tools::tool_start,
+            tools::tool_stop,
+            tools::tool_send,
+            tools::tool_status,
+            tools::net_interfaces,
+            tools::tool_qr,
+            crypto_b64_encode,
+            crypto_b64_decode,
+            crypto_b64_encode_file,
+            crypto_b64_decode_file,
+            crypto_hash_text,
+            crypto_hash_file,
+            crypto_aes_encrypt,
+            crypto_aes_decrypt,
+            crypto_aes_encrypt_file,
+            crypto_aes_decrypt_file,
+            crypto_rsa_keygen,
+            crypto_rsa_encrypt,
+            crypto_rsa_decrypt,
+            crypto_rsa_encrypt_file,
+            crypto_rsa_decrypt_file,
+            crypto_rsa_sign,
+            crypto_rsa_verify,
+            crypto_rsa_sign_file,
+            crypto_rsa_verify_file,
+            data_fmt,
+            hex_read_page,
+            hex_write_bytes,
+            hex_write_batch,
+            hex_append_bytes,
+            net_qrcode_svg,
+            net_qrcode_png,
+            net_barcode_svg,
+            net_ip_query,
+            net_dns_resolve,
+            tools::modbus::modbus_rtu_request,
+            tools::modbus::modbus_tcp_request,
+            tools::modbus::modbus_reg_get,
+            tools::modbus::modbus_reg_set,
+            tools::modbus::crc_calc,
+            drop_bridge_cover,
+            drop_bridge_park,
+            drop_bridge_event,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

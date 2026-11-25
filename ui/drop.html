@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>drop-bridge</title>
+  <style>html, body { background: transparent; margin: 0; padding: 0; }</style>
+</head>
+<body>
+<script>
+  // 拖放桥接页：本窗口常驻屏幕外（dragDropEnabled:true），主窗口检测到文件拖入时
+  // 会被移到主窗口上方接管系统 drop。drop 拿到真实文件路径后转发给主窗口处理。
+  (function () {
+    // 桥接页是透明窗口，永远不应显示 WebView2 自带右键菜单
+    document.addEventListener("contextmenu", (e) => e.preventDefault());
+    const t = window.__TAURI__ || {};
+    const listen = t.event && t.event.listen;
+    const invoke = t.core && t.core.invoke;
+    if (!listen || !invoke) return;
+    // v2 的拖放事件统一在 tauri://drag-drop（payload 带 type/paths），个别版本拆分为
+    // tauri://drag-leave / tauri://drag-cancel：一并监听，全部归一转发
+    listen("tauri://drag-drop", (e) => {
+      const p = (e && e.payload) || {};
+      invoke("drop_bridge_event", { paths: p.paths || null, kind: p.type || "drop" }).catch(() => {});
+    });
+    const cancel = () => { invoke("drop_bridge_event", { paths: null, kind: "leave" }).catch(() => {}); };
+    listen("tauri://drag-leave", cancel);
+    listen("tauri://drag-cancel", cancel);
+  })();
+</script>
+</body>
+</html>

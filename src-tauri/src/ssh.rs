@@ -51,18 +51,71 @@ pub fn emit_data(app: &AppHandle, id: u32, bytes: &[u8]) {
 
 // ---------------------------------------------------------------- 客户端 Handler
 
-pub struct ClientHandler;
+/// SSH 客户端握手 Handler：负责服务器主机指纹校验（防中间人攻击）
+/// - expected_fp = Some(fp)：与服务器实际指纹逐一比对，不符即拒绝连接
+/// - expected_fp = None：接受任意指纹（首次连接已由前端弹窗向用户确认），但记录实际指纹
+pub struct ClientHandler {
+    pub expected_fp: Option<String>,
+    /// 本次握手服务器实际呈现的指纹（SHA256:xxx，OpenSSH 格式）
+    pub actual_fp: Arc<Mutex<Option<String>>>,
+    /// 指纹与期望不符（被拒绝时置位，连接失败后据此给出准确告警）
+    pub mismatch: Arc<AtomicBool>,
+}
 
 impl client::Handler for ClientHandler {
     type Error = russh::Error;
 
     async fn check_server_key(
         &mut self,
-        _server_public_key: &russh::keys::PublicKey,
+        server_public_key: &russh::keys::PublicKey,
     ) -> Result<bool, Self::Error> {
-        // TODO: 指纹校验 / known_hosts 管理（框架阶段先放行）
-        Ok(true)
+        // OpenSSH 同款格式：SHA256 + 公钥 blob 的 base64（无填充）
+        let fp = server_public_key
+            .fingerprint(russh::keys::HashAlg::Sha256)
+            .to_string();
+        *self.actual_fp.lock().unwrap() = Some(fp.clone());
+        match &self.expected_fp {
+            Some(exp) if *exp != fp => {
+                self.mismatch.store(true, Ordering::Relaxed);
+                Ok(false) // 拒绝该主机密钥：client::connect 将返回失败
+            }
+            _ => Ok(true),
+        }
     }
+}
+
+/// 探测服务器主机指纹：完成密钥交换后立即断开（不认证）。
+/// 首次连接前由前端调用，向用户展示指纹并询问是否信任保存。
+pub async fn probe_fingerprint(state: &SshState, host: String, port: u16) -> Result<String, String> {
+    state
+        .rt
+        .spawn(async move {
+            let config = Arc::new(client::Config {
+                // 探测专用：快速超时，避免不可达主机拖住 UI
+                inactivity_timeout: Some(Duration::from_secs(8)),
+                ..Default::default()
+            });
+            let handler = ClientHandler {
+                expected_fp: None,
+                actual_fp: Arc::new(Mutex::new(None)),
+                mismatch: Arc::new(AtomicBool::new(false)),
+            };
+            let actual = handler.actual_fp.clone();
+            let fut = client::connect(config, (host.as_str(), port), handler);
+            let h = tokio::time::timeout(Duration::from_secs(10), fut)
+                .await
+                .map_err(|_| format!("探测 {}:{} 超时（10 秒）", host, port))?
+                .map_err(|e| format!("探测 {}:{} 失败: {e}", host, port))?;
+            let fp = actual
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| format!("{}:{} 未提供主机密钥", host, port))?;
+            let _ = h.disconnect(Disconnect::ByApplication, "", "English").await;
+            Ok(fp)
+        })
+        .await
+        .map_err(|e| format!("探测任务失败: {e}"))?
 }
 
 // ---------------------------------------------------------------- 连接状态
@@ -124,6 +177,8 @@ pub struct ConnectParams {
     pub key_path: String,
     pub key_pass: String,
     pub term: String, // 终端类型（TERM），决定服务器是否下发颜色码等能力
+    /// 期望的服务器主机指纹（SHA256:xxx）；None = 首次连接（前端已确认信任），记录但不校验
+    pub expected_fp: Option<String>,
 }
 
 // ---------------------------------------------------------------- 认证与 shell 建立
@@ -237,9 +292,27 @@ async fn setup(
         ..Default::default()
     });
 
-    let mut h = client::connect(config, (p.host.as_str(), p.port), ClientHandler)
-        .await
-        .map_err(|e| format!("连接 {}:{} 失败: {e}", p.host, p.port))?;
+    let handler = ClientHandler {
+        expected_fp: p.expected_fp.clone(),
+        actual_fp: Arc::new(Mutex::new(None)),
+        mismatch: Arc::new(AtomicBool::new(false)),
+    };
+    let (actual_fp, mismatch) = (handler.actual_fp.clone(), handler.mismatch.clone());
+    let mut h = match client::connect(config, (p.host.as_str(), p.port), handler).await {
+        Ok(h) => h,
+        Err(e) => {
+            // 指纹被拒：给出明确的安全告警（含期望/实际指纹），而非笼统的连接失败
+            if mismatch.load(Ordering::Relaxed) {
+                let actual = actual_fp.lock().unwrap().clone().unwrap_or_default();
+                let expected = p.expected_fp.unwrap_or_default();
+                return Err(format!(
+                    "主机指纹校验失败：期望 {}，服务器实际 {}。\n可能存在中间人攻击，或服务器主机密钥已更换（如重装系统）。\n如确认是服务器变更，可更新指纹后重连。",
+                    expected, actual
+                ));
+            }
+            return Err(format!("连接 {}:{} 失败: {e}", p.host, p.port));
+        }
+    };
 
     authenticate(&mut h, &p).await?;
 

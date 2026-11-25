@@ -1,15 +1,52 @@
 @echo off
-rem SmartXterm ç¼–è¯‘è„šæœ¬ï¼šrelease ç¼–è¯‘å¹¶æŠŠ exe å¤åˆ¶åˆ°é¡¹ç›®æ ¹ç›®å½•
-cd /d src-tauri
+rem SmartXterm ±àÒë½Å±¾
+rem ÓÃ·¨:
+rem   build.cmd           ×îÖÕ°æ£ºopt-level=z + fat LTO + panic=abort£¬exe ×îĞ¡£¬Á´½Ó½ÏÂı
+rem   build.cmd release   Í¬ÉÏ£¬×îÖÕ°æ
+rem   build.cmd fast      ²âÊÔ°æ£º¹Ø LTO + 16 codegen units£¬±àÒë¿ì£¬exe ½Ï´ó
+cd /d "%~dp0src-tauri"
+
 set PATH=D:\software\develop_tools\w64devkit\bin;D:\software\rust\cargo\bin;%PATH%
 set RUSTUP_HOME=D:\software\rust\rustup
 set CARGO_HOME=D:\software\rust\cargo
-cargo build --release
+
+echo [build] ¼ì²é¹¤¾ßÁ´£¨windres ÓÉ±àÒë½×¶ÎÊµ²â£¬²»Ö§³Ö»áÖ±½Ó±¨´í£©...
+where windres >nul 2>&1
 if errorlevel 1 (
-  echo.
-  echo [build] ç¼–è¯‘å¤±è´¥
+  echo [build] ´íÎó£ºPATH ÖĞÕÒ²»µ½ windres
   exit /b 1
 )
+
+rem GCC16 ÒÆ³ıÁË libgcc_eh.a£¬È±Ê§ÔòÓÃ libgcc.a ²¹Ò»·İ
+if exist "D:\software\develop_tools\w64devkit\lib\gcc\x86_64-w64-mingw32\16.2.0\libgcc.a" (
+  if not exist "D:\software\develop_tools\w64devkit\lib\gcc\x86_64-w64-mingw32\16.2.0\libgcc_eh.a" (
+    echo [build] ×Ô¶¯²¹Æë libgcc_eh.a£¨GCC16 ¼æÈİ£©...
+    copy /Y "D:\software\develop_tools\w64devkit\lib\gcc\x86_64-w64-mingw32\16.2.0\libgcc.a" "D:\software\develop_tools\w64devkit\lib\gcc\x86_64-w64-mingw32\16.2.0\libgcc_eh.a" >nul
+  )
+)
+
+rem ÇåµôÒ×ËÀËøµÄÔöÁ¿»º´æ
+if exist target\release\incremental rmdir /s /q target\release\incremental
+
+set "MODE=%~1"
+if /I "%MODE%"=="fast" (
+  echo [build] ²âÊÔ°æ£¨¹Ø LTO + 16 codegen units£¬±àÒë¿ì£©...
+  cargo build --release --config "profile.release.lto=false" --config "profile.release.codegen-units=16" --config "profile.release.incremental=false"
+) else if "%MODE%"=="" (
+  echo [build] ×îÖÕ°æ£¨opt-level=z + fat LTO + panic=abort£¬exe ×îĞ¡£¬Á´½Ó½ÏÂı£©...
+  cargo build --release --config "profile.release.incremental=false"
+) else if /I "%MODE%"=="release" (
+  echo [build] ×îÖÕ°æ£¨thin LTO + µ¥ codegen unit£¬exe ×îĞ¡£¬Á´½Ó½ÏÂı£©...
+  cargo build --release --config "profile.release.incremental=false"
+) else (
+  echo [build] Î´Öª²ÎÊı: %MODE%£¨¿ÉÓÃ: fast / release£¬Ä¬ÈÏ release£©
+  exit /b 1
+)
+if errorlevel 1 (
+  echo [build] ±àÒëÊ§°Ü¡£
+  echo [build] Èô±¨ os error 5£º»ğÈŞËøÁËÄ³¸ö .rcgu.o£¬É¾µô±¨´íÖĞµÄÎÄ¼şºóÖØÅÜ±¾½Å±¾¡£
+  exit /b 1
+)
+
 copy /Y target\release\smartxterm.exe ..\ >nul
-echo.
-echo [build] å®Œæˆ: smartxterm.exe å·²å¤åˆ¶åˆ°é¡¹ç›®æ ¹ç›®å½•
+echo [build] Íê³É: smartxterm.exe ÒÑ¸´ÖÆµ½ÏîÄ¿¸ùÄ¿Â¼

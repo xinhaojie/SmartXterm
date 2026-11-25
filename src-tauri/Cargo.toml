@@ -1,6 +1,6 @@
 [package]
 name = "smartxterm"
-version = "1.0.0"
+version = "2.1.0"
 edition = "2021"
 
 [build-dependencies]
@@ -14,7 +14,6 @@ serde_json = "1"
 russh = { version = "0.54", default-features = false, features = ["ring", "flate2", "rsa"] }
 russh-sftp = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
-futures-core = "0.3"
 chrono = "0.4"
 base64 = "0.22"
 rfd = "0.18.0"
@@ -23,6 +22,33 @@ arboard = "3"
 # 串口控制台（调试 Linux 系统控制台）
 serialport = "4"
 # 本地终端（PowerShell/WSL）：ConPTY API（0.52 已在依赖树，HANDLE = isize）
+# 密码/私钥口令安全存储：Windows 凭据管理器 / macOS 钥匙串 / Linux Secret Service
+keyring = "3"
+# 工具集：局域网文件服务（HTTP/FTP/TFTP）
+axum = { version = "0.8", features = ["multipart"] }
+tower-http = { version = "0.6", features = ["fs"] }
+libunftp = "0.25"
+unftp-sbe-fs = "0.4"
+unftp-core = "0.1"
+async-trait = "0.1"
+qrcodegen = "1"
+if-addrs = "0.13"
+# 加密工具：摘要 / 对称 / 非对称（全部纯 Rust，windows-gnu 无需 NASM）
+md-5 = "0.10"
+sha2 = "0.10"
+aes = "0.8"
+cipher = { version = "0.4", features = ["block-padding"] }
+aes-gcm = "0.10"
+cbc = { version = "0.1", features = ["block-padding", "std"] }
+pbkdf2 = { version = "0.12", features = ["hmac"] }
+rsa = { version = "0.9", features = ["sha2"] }
+rand = "0.8"
+# 数据工具：格式校验 / 十六进制编辑 / 条码 / IP 查询
+toml_edit = "0.22"
+configparser = "1"
+quick-xml = "0.37"
+barcoders = "2"
+ureq = { version = "2", default-features = false, features = ["tls"] }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.52", features = [
     "Win32_Foundation",
@@ -35,9 +61,13 @@ windows-sys = { version = "0.52", features = [
 ] }
 
 [profile.release]
-opt-level = 2
-strip = true
-# thin LTO + 单 codegen unit：死代码剔除 + 跨单元优化，exe 21.5MB → 约 8.8MB
-# 代价：链接明显变慢（全量重编约 5-8 分钟）。测试期可临时改为 lto=false + codegen-units=16 提速
-lto = "thin"
+# 最终版体积优先：终端交互对 opt-level 不敏感，z 比 2 明显更小
+opt-level = "z"
+# fat LTO 做最彻底的跨 crate 死代码剔除；代价是链接显著变慢
+lto = "fat"
 codegen-units = 1
+# 去掉 unwind 表与 panic 运行时（代码里没有 catch_unwind，依赖的 panic 捕获也不会跨 FFI 使用）
+panic = "abort"
+strip = true
+incremental = false
+debug = 0

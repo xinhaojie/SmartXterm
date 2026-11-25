@@ -5,6 +5,42 @@ const { listen } = window.__TAURI__.event;
 // 剪贴板读写统一走后端 arboard 命令：绕过 WebView2 navigator.clipboard 的权限询问弹窗
 const clipRead = () => invoke("clipboard_read");
 const clipWrite = (t) => invoke("clipboard_write", { text: t });
+// 右键 contextmenu 触发前，xterm 自身处理会改写隐藏 textarea 并抢焦点；
+// 在捕获阶段先抢存选区，避免 getSelection() 在 WebView2 下取空导致复制失效。
+let termRightSel = "";
+
+// ---------------------------------------------------------------- 横向滚动（拖拽 + 本次运行期间保持）
+// sessionStorage 仅在本次应用运行期间有效：刷新/重渲染保留拖动位置，重启软件后归零
+const SS_SCROLL = { cmds: "smartxterm.scroll.cmds", sys: "smartxterm.scroll.sys", open: "smartxterm.barOpen.cmds" };
+function ssGet(key, fallback) {
+  try { const v = sessionStorage.getItem(key); return v === null ? fallback : JSON.parse(v); }
+  catch { return fallback; }
+}
+function ssSet(key, value) {
+  try { sessionStorage.setItem(key, JSON.stringify(value)); } catch { /* 隐私模式忽略 */ }
+}
+function bindBarDrag(scroll, onScrolled) {
+  let down = false, dragX = 0, dragLeft = 0, moved = false;
+  scroll.addEventListener("pointerdown", (ev) => {
+    if (ev.button !== 0) return;
+    down = true; moved = false; dragX = ev.clientX; dragLeft = scroll.scrollLeft;
+  });
+  scroll.addEventListener("pointermove", (ev) => {
+    if (!down) return;
+    const dx = ev.clientX - dragX;
+    if (Math.abs(dx) > 4) moved = true;
+    scroll.scrollLeft = dragLeft - dx;
+  });
+  const endDrag = () => { if (down) { down = false; setTimeout(() => { moved = false; }, 0); } };
+  scroll.addEventListener("pointerup", endDrag);
+  scroll.addEventListener("pointerleave", endDrag);
+  scroll.addEventListener("pointercancel", endDrag);
+  // 拖动过的松手瞬间抑制误触：命令按钮不执行，状态项不响应
+  scroll.addEventListener("click", (ev) => {
+    if (moved) { ev.stopPropagation(); ev.preventDefault(); }
+  }, true);
+  scroll.addEventListener("scroll", () => { if (onScrolled) onScrolled(scroll.scrollLeft); });
+}
 
 // ---------------------------------------------------------------- 元素引用
 const $ = (id) => document.getElementById(id);
@@ -25,7 +61,27 @@ function renderSftpTime(s) {
 const tabbar = $("tabbar");
 const stConn = $("st-conn");
 const stSftp = $("st-sftp");
+// 状态栏分区：
+//   左侧 = 持久状态（连接状态 #st-conn、SFTP 目录 #st-sftp）
+//   右侧 = 统一结果区 #st-msg-area（传输进度/结果、复制粘贴、导入导出等所有临时消息）
+// 两类互不混用：结果不再挤进目录文本，也不再占用连接状态。
+function setSftpBase(text) { stSftp.textContent = text; }
+
 const stProgress = $("st-progress");
+let stNotifyTimer = 0;
+// sticky=true 常驻不消失（用于持续更新的传输进度）；否则超时自动清除、错误停留更久
+function stNotify(text, isErr, sticky) {
+  clearTimeout(stNotifyTimer);
+  stProgress.textContent = text || "";
+  stProgress.classList.toggle("err", !!isErr);
+  stProgress.classList.toggle("sticky", !!sticky);
+  if (text && !sticky) stNotifyTimer = setTimeout(() => {
+    stProgress.textContent = "";
+    stProgress.classList.remove("err");
+  }, isErr ? 6000 : 3500);
+}
+// 传输进度/结果也走统一结果区（进度常驻，完成/失败由调用方传 sticky=false 超时消失）
+function stStatus(text, isErr, sticky) { stNotify(text, isErr, sticky); }
 
 // ---------------------------------------------------------------- 状态
 // sessions: Map<id, {id, desc, term, termBox, fit, welcome, logText, dec, curPath, entries, selEntry, closed}>
@@ -79,11 +135,141 @@ function esc(s) {
 
 // ---------------------------------------------------------------- 事件监听
 
+// ---------------------------------------------------------------- 关键词高亮（xterm 写入前 ANSI 感知染色，默认开启）
+// 纯文本段中的日志关键词 / IP 地址染色（error 红 / warn 黄 / debug 灰 / info 青 / 成功绿 / IP 紫）。
+// 服务器自己输出 ANSI 颜色的段不动（只染无显式前景色的文本）；检测到备用屏缓冲
+// （vim/htop 等全屏程序 \x1b[?1049h 切换）时整体旁路；chunk 边界截断的转义序列 /
+// 关键词前缀暂存尾缓冲，40ms 定时兜底冲刷，避免半截词永久滞留。
+
+const KW_PREF_KEY = "kw_highlight_pref";
+let kwPrefOn = localStorage.getItem(KW_PREF_KEY) !== "0";
+
+const KW_RE = /\b(fatal|error|failed|fail|failure|unable|invalid|cannot|denied|reject|critical|panic)\b|\b(warning|warn)\b|\b(debug)\b|\b(info|notice)\b|\b(success(?:ful)?|completed?|online)\b|\b(\d{1,3}(?:\.\d{1,3}){3})\b/gi;
+const KW_SGR = ["1;31", "1;33", "90", "36", "32", "35"];   // 组1错误粗红 / 2警告粗黄 / 3debug灰 / 4info青 / 5成功绿 / 6IP紫
+const KW_WORDS = ["fatal", "error", "failed", "fail", "failure", "unable", "invalid", "cannot", "denied",
+  "reject", "critical", "panic", "warning", "warn", "debug", "info", "notice",
+  "success", "successful", "complete", "completed", "online"];
+
+// 纯文本段染色（SGR 注入后用 39 恢复默认前景色；该段本来无自定义前景色，故 39 即还原）
+function kwColorize(seg) {
+  return seg.replace(KW_RE, (m, p1, p2, p3, p4, p5) => {
+    const g = p1 !== undefined ? 1 : p2 !== undefined ? 2 : p3 !== undefined ? 3
+      : p4 !== undefined ? 4 : p5 !== undefined ? 5 : 6;
+    return `\x1b[${KW_SGR[g - 1]}m${m}\x1b[39m`;
+  });
+}
+
+// SGR 参数流 → 是否处于显式前景色状态（38/30-37/90-97 置位，0/39 复位）
+function kwSgrFg(ps, prev) {
+  let fg = prev;
+  for (let i = 0; i < ps.length; i++) {
+    const p = ps[i];
+    if (Number.isNaN(p)) continue;
+    if (p === 0 || p === 39) fg = false;
+    else if (p === 38) { fg = true; i += ps[i + 1] === 5 ? 2 : 4; }
+    else if ((p >= 30 && p <= 37) || (p >= 90 && p <= 97)) fg = true;
+  }
+  return fg;
+}
+
+// 状态机处理一块输出：拆转义序列（CSI/OSC/双字符）、跟踪前景色与备用屏状态，
+// 文本段按当前状态决定是否染色；返回 { out, tail }
+function kwProcess(s, text, force) {
+  const st = s.kw || (s.kw = { fg: false, alt: false });
+  let out = "", i = 0, runStart = 0, escIncomplete = false;
+  const n = text.length;
+  const flush = (end) => {
+    if (end > runStart) {
+      const seg = text.slice(runStart, end);
+      out += (!kwPrefOn || st.alt || st.fg) ? seg : kwColorize(seg);
+    }
+  };
+  while (i < n) {
+    if (text[i] !== "\x1b") { i++; continue; }
+    const c1 = text[i + 1];
+    if (c1 === undefined) { escIncomplete = true; break; }
+    if (c1 === "[") {                       // CSI：ESC [ 参数 final(0x40-0x7E)
+      let j = i + 2;
+      while (j < n && !(text[j] >= "@" && text[j] <= "~")) j++;
+      if (j >= n) { escIncomplete = true; break; }
+      flush(i);
+      const body = text.slice(i + 2, j), fin = text[j];
+      if (fin === "m") {
+        const ps = body === "" ? [0] : body.split(";").map((v) => parseInt(v === "" ? "0" : v, 10));
+        st.fg = kwSgrFg(ps, st.fg);
+      } else if (fin === "h" || fin === "l") {
+        if (/\?10(?:49|47)|\?47/.test(body)) st.alt = fin === "h";   // 备用屏切换
+      }
+      out += text.slice(i, j + 1);
+      i = j + 1;
+      runStart = i;
+    } else if (c1 === "]") {                // OSC：ESC ] ... (BEL | ESC \)
+      let j = i + 2;
+      while (j < n && text[j] !== "\x07" && !(text[j] === "\x1b" && text[j + 1] === "\\")) j++;
+      if (j >= n) { escIncomplete = true; break; }
+      flush(i);
+      const end = text[j] === "\x07" ? j + 1 : j + 2;
+      out += text.slice(i, end);
+      i = end;
+      runStart = i;
+    } else {                                // 双字符转义（ESC 7 / ESC 8 / ESC = 等）
+      flush(i);
+      out += text.slice(i, Math.min(n, i + 2));
+      i += 2;
+      runStart = Math.min(n, i);
+    }
+  }
+  // 尾部滞留：先决定暂存片段，再冲刷（片段不能先进 out，否则既显示又滞留会重复输出）
+  let tail = "";
+  if (escIncomplete) {
+    flush(i);
+    tail = text.slice(i);
+    if (force) { out += tail; tail = ""; }  // 兜底冲刷：40ms 无后续，不完整转义原样输出
+  } else {
+    let frag = "";
+    if (!force && kwPrefOn) {   // 可能是"被截断的关键词/IP 前缀"的尾部片段
+      const m = text.slice(runStart).match(/[A-Za-z]+$|\d{1,3}(?:\.\d{0,3}){0,3}\.?$/);
+      if (m) {
+        const f = m[0];
+        const hold = /[.\d]/.test(f) ? true
+          : KW_WORDS.some((k) => k.startsWith(f.toLowerCase()) && k.length > f.length);
+        if (hold) frag = f;
+      }
+    }
+    flush(n - frag.length);
+    tail = frag;
+  }
+  return { out, tail };
+}
+
+// ssh-data 写入前过滤入口：合并上一帧尾缓冲，处理，尾缓冲挂 40ms 兜底定时器
+function kwFilter(s, text) {
+  const pend = s.kwTail || "";
+  if (pend) { s.kwTail = ""; clearTimeout(s.kwTimer); s.kwTimer = null; }
+  const { out, tail } = kwProcess(s, pend + text, false);
+  if (tail) {
+    s.kwTail = tail;
+    s.kwTimer = setTimeout(() => {
+      s.kwTimer = null;
+      if (s.closed || !s.term) { s.kwTail = ""; return; }
+      const t = s.kwTail || "";
+      s.kwTail = "";
+      if (t) s.term.write(kwProcess(s, t, true).out);
+    }, 40);
+  }
+  return out;
+}
+
+// 无转义序列的纯文本写入（信息行等）：跟随关键词高亮偏好与备用屏状态
+function kwPlain(s, text) {
+  return (!kwPrefOn || (s.kw && s.kw.alt)) ? text : kwColorize(text);
+}
+
 listen("ssh-data", (e) => {
   const s = sessions.get(e.payload.id);
   if (!s) return;
   const text = s.dec.decode(b64ToBytes(e.payload.data), { stream: true });
-  ensureTerm(s).write(text);   // xterm 内部带缓冲与渲染调度，数据洪流也不阻塞 UI
+  ensureTerm(s).write(kwFilter(s, text));   // xterm 内部带缓冲与渲染调度，数据洪流也不阻塞 UI
   s.logText += stripAnsi(text);
   if (s.logText.length > LOG_TXT_MAX) s.logText = s.logText.slice(-LOG_TXT_KEEP);
 });
@@ -93,7 +279,7 @@ listen("ssh-info", (e) => {
   // 有 id 且属于某会话：写入该会话缓冲；无 id：仅全局状态
   if (p.id != null) {
     const s = sessions.get(p.id);
-    if (s && s.term) s.term.write(`\n[${p.time}] ${p.text}\n`);   // 信息行写入终端
+    if (s && s.term) s.term.write(kwPlain(s, `\n[${p.time}] ${p.text}\n`));   // 信息行写入终端（跟随关键词高亮）
   }
   if (p.level === "error" && p.id != null) {
     const s = sessions.get(p.id);
@@ -118,7 +304,8 @@ listen("sftp-progress", (e) => {
   const p = e.payload;
   if (p.total > 0) {
     const pct = Math.min(100, Math.round((p.transferred / p.total) * 100));
-    stProgress.textContent = `${p.file}  ${fmtSize(p.transferred)}/${fmtSize(p.total)} (${pct}%)`;
+    const tag = p.files > 0 ? ` [${p.idx}/${p.files}]` : "";   // 目录传输：第 i / 共 n 个文件
+    stStatus(`${p.file}${tag}  ${fmtSize(p.transferred)}/${fmtSize(p.total)} (${pct}%)`, false, true);
   }
 });
 
@@ -159,11 +346,15 @@ function parseSysmon(s, text) {
   s.sysPrev = { cpu, net, at: Date.now() };
   // 历史（悬浮折线图用）：每会话保留最近 30 个采样（2s × 30 ≈ 1 分钟）
   const memPct = mem[0] > 0 ? Math.round(((mem[0] - mem[1]) / mem[0]) * 1000) / 10 : null;
-  s.sysHist = s.sysHist || { cpu: [], mem: [] };
+  s.sysHist = s.sysHist || { cpu: [], mem: [], net: { up: [], down: [] } };
+  if (!s.sysHist.net) s.sysHist.net = { up: [], down: [] };
   s.sysHist.cpu.push(cpuPct);
   s.sysHist.mem.push(memPct);
-  if (s.sysHist.cpu.length > 30) s.sysHist.cpu.shift();
-  if (s.sysHist.mem.length > 30) s.sysHist.mem.shift();
+  s.sysHist.net.up.push(upMbps);
+  s.sysHist.net.down.push(downMbps);
+  for (const arr of [s.sysHist.cpu, s.sysHist.mem, s.sysHist.net.up, s.sysHist.net.down]) {
+    if (arr.length > 30) arr.shift();
+  }
   // TCP：按本地端口统计 ESTABLISHED 数（服务端口视角，如 22/6000）
   const ports = {};
   for (const p of f[6].trim().split(/\s+/).filter(Boolean)) {
@@ -175,6 +366,7 @@ function parseSysmon(s, text) {
     .sort((a, b) => b[0] - a[0])
     .map(([p, n]) => { connsTotal += n; return `${n} (port ${p})`; });
   const conns = connParts.join(", ");
+
   // 用户："root x2 srv x1" -> "root (x2) srv (x1)"
   const uTok = f[7].trim().split(/\s+/).filter(Boolean);
   const users = uTok.length
@@ -189,6 +381,7 @@ function parseSysmon(s, text) {
     upMbps,
     conns,
     connsTotal,
+    connParts,
     users,
     upSec: Number(f[5]) || 0,
     disks: f[8].trim().split(/\s+/).filter(Boolean),
@@ -223,32 +416,80 @@ function hideSysTip() {
   if (sysTipEl) sysTipEl.hidden = true;
 }
 
-// 采样序列 → 内联 SVG 折线（0–100% 标度；null 采样断开跳过）
-function sysSparkSvg(vals, color) {
+// 网速值格式化（折线图右上角标签用）
+function fmtMbpsLabel(v) {
+  if (v == null) return "…";
+  if (v >= 1000) return (v / 1000).toFixed(2) + " Gb/s";
+  if (v >= 100) return v.toFixed(1) + " Mb/s";
+  return v.toFixed(2) + " Mb/s";
+}
+
+// 采样序列 → 内联 SVG 折线；null 采样断开跳过
+// pct=true 时按 0–100% 固定标度；否则按序列最大值动态标度（网速）
+function sysSparkSvg(vals, color, pct = true) {
   const W = 220, H = 64, P = 5;
   const idx = vals.map((v, i) => (v == null ? null : i)).filter((v) => v !== null);
   if (idx.length < 2) return "";
+  const maxV = pct ? 100 : Math.max(0.5, Math.max(...vals.filter((v) => v != null)) * 1.15);
   const x = (i) => P + (i / Math.max(1, vals.length - 1)) * (W - 2 * P);
-  const y = (v) => H - P - (Math.max(0, Math.min(100, v)) / 100) * (H - 2 * P);
+  const y = (v) => H - P - (Math.max(0, Math.min(maxV, v)) / maxV) * (H - 2 * P);
   const pts = idx.map((i) => `${x(i).toFixed(1)},${y(vals[i]).toFixed(1)}`).join(" ");
   const last = vals[idx[idx.length - 1]];
+  const tag = pct ? `${last}%` : fmtMbpsLabel(last);
   return `<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg">` +
     `<line x1="${P}" y1="${H - P}" x2="${W - P}" y2="${H - P}" stroke="rgba(128,128,128,.35)" stroke-width="1"/>` +
     `<line x1="${P}" y1="${P}" x2="${W - P}" y2="${P}" stroke="rgba(128,128,128,.2)" stroke-width="1" stroke-dasharray="3,3"/>` +
     `<polyline points="${pts}" fill="none" stroke="${color}" stroke-width="1.6" stroke-linejoin="round"/>` +
-    `<text x="${W - P}" y="${P + 10}" text-anchor="end" font-size="11" fill="${color}">${last}%</text>` +
+    `<text x="${W - P}" y="${P + 10}" text-anchor="end" font-size="11" fill="${color}">${tag}</text>` +
     `</svg>`;
 }
+
+const SYS_KINDS = {
+  cpu:     { hist: (h) => h.cpu,            color: "#3b8eea", pct: true,  label: "CPU 占用" },
+  mem:     { hist: (h) => h.mem,            color: "#0dbc79", pct: true,  label: "内存占用" },
+  "net-up":   { hist: (h) => (h.net || {}).up || [],   color: "#e8a33d", pct: false, label: "上行速度" },
+  "net-down": { hist: (h) => (h.net || {}).down || [], color: "#42b8d4", pct: false, label: "下行速度" },
+  // 列表型悬浮：与折线卡同款弹层，内容为竖向逐条展示
+  conns: { label: "TCP 连接（按本地端口）", list: (s) => (s.sysParsed && s.sysParsed.connParts) || [] },
+  disk: {
+    label: "磁盘挂载点用量",
+    list: (s) =>
+      ((s.sysParsed && s.sysParsed.disks) || [])
+        .map((m) => { const i = m.lastIndexOf(":"); return i > 0 ? [m.slice(0, i), m.slice(i + 1)] : null; })
+        .filter(Boolean),
+  },
+};
 
 function showSysTip(kind, s, anchor) {
   sysHover = { kind };
   const t = ensureSysTip();
-  const hist = s.sysHist || { cpu: [], mem: [] };
-  const vals = kind === "cpu" ? hist.cpu : hist.mem;
-  const label = kind === "cpu" ? "CPU 占用 · 最近 1 分钟" : "内存占用 · 最近 1 分钟";
-  const svg = sysSparkSvg(vals, kind === "cpu" ? "#3b8eea" : "#0dbc79");
-  t.innerHTML = `<div class="tip-title">${label}（${vals.filter((v) => v != null).length} 个采样）</div>` +
-    (svg || `<div class="tip-empty">采样不足，稍等片刻…</div>`);
+  const cfg = SYS_KINDS[kind] || SYS_KINDS.cpu;
+  if (cfg.list) {
+    // 列表型：每个条目竖向一行（TCP 按端口 / 磁盘按挂载点）
+    const rows = cfg.list(s) || [];
+    const body = rows.length
+      ? rows.map((r) => {
+          if (Array.isArray(r)) {
+            // 磁盘：[挂载点, 使用率]；≥90% 标红
+            const hot = parseInt(r[1], 10) >= 90;
+            return `<div class="tip-row"><span>${esc(r[0])}</span><span class="${hot ? "tip-hot" : "tip-val"}">${esc(r[1])}</span></div>`;
+          }
+          // TCP："3 (port 22)" → port 22 | 3 条
+          const m = String(r).match(/^(\d+) \(port (\d+)\)$/);
+          return m
+            ? `<div class="tip-row"><span>port ${esc(m[2])}</span><span class="tip-val">${esc(m[1])} 条</span></div>`
+            : `<div class="tip-row"><span>${esc(String(r))}</span></div>`;
+        }).join("")
+      : `<div class="tip-empty">暂无数据</div>`;
+    t.innerHTML = `<div class="tip-title">${cfg.label}（共 ${rows.length} 项）</div>` + body;
+  } else {
+    const hist = s.sysHist || { cpu: [], mem: [], net: { up: [], down: [] } };
+    const vals = cfg.hist(hist);
+    const label = `${cfg.label} · 最近 1 分钟`;
+    const svg = sysSparkSvg(vals, cfg.color, cfg.pct);
+    t.innerHTML = `<div class="tip-title">${label}（${vals.filter((v) => v != null).length} 个采样）</div>` +
+      (svg || `<div class="tip-empty">采样不足，稍等片刻…</div>`);
+  }
   t.hidden = false;
   const r = anchor.getBoundingClientRect();
   t.style.left = Math.max(4, Math.round(r.left)) + "px";
@@ -261,8 +502,8 @@ function renderSysbar(s) {
   if (!sysmonPrefOn()) { bar.innerHTML = ""; bar.hidden = true; return; }
   const d = s && !s.closed ? s.sysParsed : null;
   if (!d) { bar.hidden = true; return; }
-  // 每秒重渲染；保留用户已滚动的位置
-  const oldScroll = bar.children[1] ? bar.children[1].scrollLeft : 0;
+  // 每秒重渲染：保留本次运行期间的横向滚动位置（拖拽后由 sessionStorage 记录）
+  const oldScroll = ssGet(SS_SCROLL.sys, 0);
   bar.innerHTML = "";
   const mk = (tag, cls, html) => {
     const el = document.createElement(tag);
@@ -271,12 +512,8 @@ function renderSysbar(s) {
     return el;
   };
   const item = (html) => { const el = mk("span", "sys-item", html); scroll.appendChild(el); return el; };
-  const left = mk("button", "cb-arrow");
-  left.id = "sys-left"; left.textContent = "◀"; left.title = "向左滑动";
   const scroll = mk("div");
   scroll.id = "sysbar-scroll";
-  const right = mk("button", "cb-arrow");
-  right.id = "sys-right"; right.textContent = "▶"; right.title = "向右滑动";
   item(`🖥️ <span class="sys-host">${esc(d.host)}</span>`);
   // CPU/内存：悬浮弹出最近 1 分钟的历史折线图
   const cpuEl = item(`🧮 ${d.cpuPct === null ? "…" : d.cpuPct + "%"}`);
@@ -287,57 +524,42 @@ function renderSysbar(s) {
   memEl.title = "内存占用（悬浮显示最近 1 分钟折线图）";
   memEl.onmouseenter = () => showSysTip("mem", s, memEl);
   memEl.onmouseleave = hideSysTip;
-  item(`⬆ ${d.upMbps === null ? "…" : d.upMbps.toFixed(2)} Mb/s`);
-  item(`⬇ ${d.downMbps === null ? "…" : d.downMbps.toFixed(2)} Mb/s`);
-  // 连接：只显示总数，按端口的明细悬浮显示
+  const upEl = item(`⬆ ${d.upMbps === null ? "…" : d.upMbps.toFixed(2)} Mb/s`);
+  upEl.title = "上行速度（悬浮显示最近 1 分钟折线图）";
+  upEl.onmouseenter = () => showSysTip("net-up", s, upEl);
+  upEl.onmouseleave = hideSysTip;
+  const downEl = item(`⬇ ${d.downMbps === null ? "…" : d.downMbps.toFixed(2)} Mb/s`);
+  downEl.title = "下行速度（悬浮显示最近 1 分钟折线图）";
+  downEl.onmouseenter = () => showSysTip("net-down", s, downEl);
+  downEl.onmouseleave = hideSysTip;
+  // 连接：只显示总数，悬浮弹出按本地端口的竖排明细（与 CPU 折线卡同款样式）
+  let connEl = null;
   if (d.conns) {
-    const el = item(`🔗 ${d.connsTotal}`);
-    el.title = `TCP 连接（按本地端口）\n${d.conns}`;
+    connEl = item(`🔗 ${d.connsTotal}`);
+    connEl.title = "TCP 连接（悬浮查看按本地端口明细）";
+    connEl.onmouseenter = () => showSysTip("conns", s, connEl);
+    connEl.onmouseleave = hideSysTip;
   }
   if (d.users) item(`👤 ${esc(d.users)}`);
   item(`⏱ ${fmtUp(d.upSec)}`);
-  // 磁盘：只显示用量最高的挂载点（≥90% 标红），全部挂载点悬浮显示
+  // 磁盘：只显示用量最高的挂载点（≥90% 标红），悬浮弹出全部挂载点竖排列表
   const dparts = d.disks
     .map((m) => { const i = m.lastIndexOf(":"); return i > 0 ? [m.slice(0, i), m.slice(i + 1)] : null; })
     .filter(Boolean);
+  let diskEl = null;
   if (dparts.length) {
     const worst = dparts.reduce((a, b) => (parseInt(b[1]) > parseInt(a[1]) ? b : a));
     const hot = parseInt(worst[1]) >= 90;
-    const el = item(`💾 ${hot ? '<span class="sys-warn">' : ""}${esc(worst[0])}: ${esc(worst[1])}${hot ? "</span>" : ""}`);
-    el.title = `磁盘挂载点用量（共 ${dparts.length} 个）\n` + dparts.map(([mp, p]) => `${mp}: ${p}`).join("   ");
+    diskEl = item(`💾 ${hot ? '<span class="sys-warn">' : ""}${esc(worst[0])}: ${esc(worst[1])}${hot ? "</span>" : ""}`);
+    diskEl.title = "磁盘挂载点用量（悬浮查看全部挂载点）";
+    diskEl.onmouseenter = () => showSysTip("disk", s, diskEl);
+    diskEl.onmouseleave = hideSysTip;
   }
-  bar.appendChild(left); bar.appendChild(scroll); bar.appendChild(right);
-  // 悬浮中的 CPU/内存折线图：重渲染后重新挂到新元素上（保持图表跟随每 2s 采样更新）
-  if (sysHover) showSysTip(sysHover.kind, s, sysHover.kind === "cpu" ? cpuEl : memEl);
-  // 结构固定为 [◀][滚动区][▶]
-  const syncArrows = () => {
-    const max = scroll.scrollWidth - scroll.clientWidth;
-    const canScroll = max > 2;
-    // 箭头始终显示（不超宽或已在端点时变暗提示），避免“看不到箭头”的困惑
-    left.style.opacity = canScroll && scroll.scrollLeft > 2 ? "1" : "0.35";
-    right.style.opacity = canScroll && scroll.scrollLeft < max - 2 ? "1" : "0.35";
-  };
-  left.onclick = () => scroll.scrollBy({ left: -160, behavior: "smooth" });
-  right.onclick = () => scroll.scrollBy({ left: 160, behavior: "smooth" });
-  scroll.addEventListener("scroll", syncArrows);
-  // 按住拖动横向滚动（拖动后抑制误触点击）
-  let dragging = false, dragX = 0, dragLeft = 0, moved = false;
-  scroll.addEventListener("pointerdown", (ev) => {
-    dragging = true; moved = false; dragX = ev.clientX; dragLeft = scroll.scrollLeft;
-  });
-  scroll.addEventListener("pointermove", (ev) => {
-    if (!dragging) return;
-    const dx = ev.clientX - dragX;
-    if (Math.abs(dx) > 4) moved = true;
-    scroll.scrollLeft = dragLeft - dx;
-  });
-  const endDrag = () => { dragging = false; };
-  scroll.addEventListener("pointerup", endDrag);
-  scroll.addEventListener("pointerleave", endDrag);
-  scroll.addEventListener("click", (ev) => {
-    if (moved) { ev.stopPropagation(); moved = false; }
-  }, true);
-  syncArrows();
+  bar.appendChild(scroll);
+  bindBarDrag(scroll, (left) => ssSet(SS_SCROLL.sys, left));
+  // 悬浮中的项目：重渲染后重新挂到新元素上（保持卡片跟随每 2s 采样更新）
+  const hoverAnchor = sysHover ? { cpu: cpuEl, mem: memEl, "net-up": upEl, "net-down": downEl, conns: connEl, disk: diskEl }[sysHover.kind] : null;
+  if (hoverAnchor) showSysTip(sysHover.kind, s, hoverAnchor);
   scroll.scrollLeft = oldScroll;
   bar.hidden = false;
 }
@@ -377,6 +599,11 @@ function xtermTheme() {
   const bg = (termThemeOverride && termThemeOverride.background) || def.bg;
   const fg = (termThemeOverride && termThemeOverride.foreground) || def.fg;
   return { background: bg, foreground: fg, cursor: fg, selectionBackground: "rgba(128,128,128,0.35)" };
+}
+// 终端画布边距同步：容器（#term-container/.xterm-box）背景始终与 xterm 画布同色，
+// 消除自定义配色/换主题时四周露出主题底色的"白边"
+function syncTermCanvasBg() {
+  document.documentElement.style.setProperty("--term-canvas-bg", xtermTheme().background);
 }
 
 // 容器尺寸变化 → 重新适配行列数并同步远端 PTY
@@ -418,7 +645,7 @@ function ensureTerm(s) {
     const k = ev.key.toLowerCase();
     if (ev.ctrlKey && !ev.altKey && !ev.metaKey && k === "c") {
       const sel = t.getSelection();
-      if (sel) { clipWrite(sel).catch(() => {}); return false; }
+      if (sel) { clipWrite(sel).then(() => t.clearSelection()).catch(() => {}); return false; }
       return true;
     }
     if (ev.ctrlKey && !ev.altKey && !ev.metaKey && k === "v") {
@@ -433,18 +660,33 @@ function ensureTerm(s) {
     if (data === "\r") detectCdFollow(s);   // 回车：先解析 cd 跟随（不向 shell 注入命令）
     sendInput(data);
   });
-  // 右键：有选中 → 复制；无选中 → 粘贴（MobaXterm 风格）
+  // 右键（捕获阶段接管，拦掉 xterm 内建的 textarea 处理，避免它抢焦点/清空选区）：
+  //   有选中 → 复制；无选中 → 粘贴（MobaXterm 风格，不弹菜单）
+  box.addEventListener("mousedown", (ev) => {
+    if (ev.button === 2) termRightSel = t.getSelection() || "";
+  }, true);
   box.addEventListener("contextmenu", (ev) => {
     ev.preventDefault();
     ev.stopPropagation();
-    const sel = t.getSelection();
+    const sel = termRightSel || t.getSelection() || "";
+    termRightSel = "";
     if (sel) {
-      clipWrite(sel).catch(() => {});
+      t.focus();
+      clipWrite(sel)
+        .then(() => {
+          t.clearSelection();                       // 复制成功后立即取消高亮，避免后续输入/粘贴难看
+          const ds = window.getSelection();
+          if (ds && ds.removeAllRanges) ds.removeAllRanges();
+          stNotify(`复制成功（${sel.length} 个字符）`);
+        })
+        .catch((e) => stNotify(`复制失败：${e}`, true));
     } else {
-      clipRead().then((txt) => { if (txt) t.paste(txt.replace(/\r?\n/g, "\r")); }).catch(() => {});
+      clipRead().then((txt) => {
+        if (txt) t.paste(txt.replace(/\r?\n/g, "\r"));
+        t.focus();
+      }).then(() => stNotify("粘贴成功")).catch((e) => stNotify(`粘贴失败：${e}`, true));
     }
-    t.focus();
-  });
+  }, true);
   if (termRO) termRO.observe(box);
   s.term = t;
   s.termBox = box;
@@ -481,7 +723,7 @@ function fitTerm(s) {
 // 纯文本提示写入（信息行/错误提示等，作用于当前激活会话）
 function appendTerm(text) {
   const s = curSession();
-  if (s && s.term) s.term.write(text);
+  if (s && s.term) s.term.write(kwPlain(s, text));
 }
 
 // ---------------------------------------------------------------- 多窗格布局（视图菜单：单/双/四窗格）
@@ -493,6 +735,7 @@ const PANE_MENU = [[1, "mi-pane-1", "单窗格"], [2, "mi-pane-2", "双窗格（
 // 终端面板与按钮容器：加载时缓存引用（renderPanes 会把它们移出文档，之后再 getElementById 会得到 null）
 const termPanelEl = $("term-panel");
 const termHeadBtnsEl = $("term-head-btns");
+const termTitleEl = $("term-title");   // 终端框左上角当前会话名
 let paneMode = [1, 2, 4].includes(parseInt(localStorage.getItem("pane_mode"))) ? parseInt(localStorage.getItem("pane_mode")) : 1;
 let paneSlots = [];   // 每个窗格显示的会话 id 或 "home"
 let paneFocus = 0;    // 焦点窗格下标
@@ -592,6 +835,11 @@ function renderPanes() {
   while (paneSlots.length < paneMode) paneSlots.push("home");
   paneSlots.length = paneMode;
   if (paneFocus >= paneMode) paneFocus = 0;
+  // 终端框左上角显示当前焦点会话名（单窗格模式下 pane-head 隐藏，这里是唯一标题）
+  const focusSid = paneSlots[paneFocus];
+  const focusS = typeof focusSid === "number" ? sessions.get(focusSid) : null;
+  if (termTitleEl) termTitleEl.textContent = focusS
+    ? focusS.desc + (focusS.closed ? "（已断开）" : "") : "终端";
 
   let placedTp = false;
   for (let i = 0; i < paneMode; i++) {
@@ -797,13 +1045,13 @@ function activateTab(id) {
 function showStatus() {
   if (activeId === "home") {
     stConn.textContent = sessions.size ? `${sessions.size} 个会话` : "未连接";
-    stSftp.textContent = "SFTP 就绪";
+    setSftpBase("SFTP 就绪");
     return;
   }
   const s = sessions.get(activeId);
   if (!s) return;
   stConn.textContent = s.closed ? `已断开（${s.desc}）` : `已连接（${s.desc}）`;
-  stSftp.textContent = s.local ? "本地会话" : s.serial ? "串口控制台" : `SFTP · ${s.curPath}`;
+  setSftpBase(s.local ? "本地会话" : s.serial ? "串口控制台" : `SFTP · ${s.curPath}`);
 }
 
 // ---------------------------------------------------------------- 会话生命周期
@@ -912,6 +1160,7 @@ function closeSession(id) {
   }
   if (s) {
     // 释放 xterm 实例与其 DOM（否则已关会话的终端容器滞留在共享容器里，且占内存）
+    if (s.kwTimer) { clearTimeout(s.kwTimer); s.kwTimer = null; }
     if (s.term && s.term.dispose) { try { s.term.dispose(); } catch (_) {} }
     if (s.termBox && s.termBox.parentElement) s.termBox.parentElement.removeChild(s.termBox);
   }
@@ -927,7 +1176,7 @@ function closeSession(id) {
   if (sessions.size === 0) {
     sftpPathInput.value = "/";
     renderList([]);
-    stSftp.textContent = "SFTP 就绪";
+    setSftpBase("SFTP 就绪");
   }
   if (activeId === id) {
     const rest = [...sessions.keys()];
@@ -1027,6 +1276,27 @@ function syncConnTypeUI() {
 $("sel-ctype").onchange = syncConnTypeUI;
 $("btn-com-refresh").onclick = () => loadSerialPorts();
 
+// ---------------------------------------------------------------- 服务器主机指纹校验（防中间人攻击）
+const KNOWN_HOSTS_KEY = "ssh_known_hosts";
+function knownHosts() {
+  try { return JSON.parse(localStorage.getItem(KNOWN_HOSTS_KEY) || "{}") || {}; } catch { return {}; }
+}
+function saveKnownHosts(m) { localStorage.setItem(KNOWN_HOSTS_KEY, JSON.stringify(m)); }
+
+// 已保存指纹 → 直接返回用于本次校验；首次连接 → 探测指纹并请用户确认（取消则中止连接）
+async function ensureHostTrust(host, port) {
+  const key = `${host}:${port}`;
+  const kh = knownHosts();
+  if (kh[key]) return kh[key];
+  const fp = await invoke("ssh_probe_fingerprint", { host, port });
+  const ok = await uiConfirm("首次连接确认",
+    `首次连接 ${host}:${port}\n\n服务器主机指纹 (SHA256)：\n${fp}\n\n请通过可信渠道核对无误后再信任。\n信任并保存后，每次连接将自动校验该指纹，防止中间人攻击。`, "信任并保存");
+  if (!ok) return null;
+  kh[key] = fp;
+  saveKnownHosts(kh);
+  return fp;
+}
+
 async function doConnect() {
   showConnError("");
   const btn = $("btn-conn");
@@ -1064,10 +1334,36 @@ async function doConnect() {
   btn.disabled = true;
   btn.textContent = "连接中…";
   try {
+    const fp = await ensureHostTrust(p.host, p.port);   // 首次连接：探测指纹并请用户确认
+    if (!fp) return;                                     // 用户取消信任 → 中止
+    p.expectedFp = fp;
     await createSession(p);
     $("in-remark").value = ""; // 连接成功后清空备注，避免残留到下一条连接
   } catch (e) {
-    showConnError(String(e));
+    const msg = String(e);
+    if (msg.includes("主机指纹校验失败")) {
+      // 指纹与已保存不一致：可能是中间人攻击或服务器重装，明确告警后允许用户确认更新
+      const fps = msg.match(/SHA256:[A-Za-z0-9+/=]{20,}/g) || [];
+      const newFp = fps[fps.length - 1];
+      const upd = await uiConfirm("主机指纹变更警告",
+        `该服务器的主机指纹与已保存的不一致！\n\n已保存：${fps[0] || "?"}\n当前实际：${newFp || "?"}\n\n可能存在中间人攻击，或服务器主机密钥已更换（如重装系统）。\n若确认是服务器变更，可更新指纹并重连。`, "更新指纹并重连");
+      if (upd && newFp) {
+        const kh = knownHosts();
+        kh[`${p.host}:${p.port}`] = newFp;
+        saveKnownHosts(kh);
+        try {
+          p.expectedFp = newFp;
+          await createSession(p);
+          $("in-remark").value = "";
+        } catch (e2) {
+          showConnError(String(e2));
+        }
+      } else {
+        showConnError("已取消连接：主机指纹校验失败（可能存在中间人攻击）");
+      }
+    } else {
+      showConnError(msg);
+    }
   } finally {
     btn.disabled = false;
     btn.textContent = "连接";
@@ -1149,7 +1445,15 @@ function fillForm(h) {
   $("sel-auth").value = h.auth || "password";
   $("in-keypath").value = h.keyPath || "";
   $("in-remark").value = h.remark || "";
+  $("in-password").value = "";   // 先清残留，避免串到另一条无保存凭据的记录
+  $("in-keypass").value = "";
   syncConnTypeUI();
+  // 凭据无感回填：从系统凭据管理器静默取回密码/私钥口令（不存在则保持为空）
+  const auth = h.auth || "password";
+  const slot = auth === "key" ? "kp" : "pw";
+  invoke("secret_load", { kind: "ssh", host: h.host, port: h.port, username: h.username, slot })
+    .then((v) => { if (v) $(auth === "key" ? "in-keypass" : "in-password").value = v; })
+    .catch(() => {});   // 静默增强：取不到不影响手动输入
 }
 
 // 显示名：优先备注
@@ -1231,10 +1535,14 @@ function histItemMenu(h) {
     });
   }
   entries.push({ label: "🗑 删除该记录", sep: true, fn: async () => {
-      if (!(await uiConfirm("删除记录", `确认删除「${historyLabel(h)}」？`, "删除"))) return;
+      if (!(await uiConfirm("删除记录", `确认删除「${historyLabel(h)}」？\n已保存的密码/私钥口令将一并从系统凭据管理器清除。`, "删除"))) return;
       saveHistoryList(loadHistory().filter(
         (x) => !(x.host === h.host && x.port === h.port && x.username === h.username)
       ));
+      // 同步清除凭据管理器里的密码与私钥口令（不存在时后端静默返回）
+      for (const slot of ["pw", "kp"]) {
+        invoke("secret_delete", { kind: "ssh", host: h.host, port: h.port, username: h.username, slot }).catch(() => {});
+      }
       renderHistory();
     } });
   return entries;
@@ -1486,18 +1794,48 @@ function renderList(entries) {
         downloadEntry(f);
       }
     };
+    row.oncontextmenu = (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      row.onclick();                     // 右键即选中该行，菜单操作作用于它
+      showCtx(ev.clientX, ev.clientY, sftpCtxMenu(true));
+    };
     sftpList.appendChild(row);
   }
 }
 
+// SFTP 列表右键菜单：条目上带下载/重命名/删除，全部含刷新/上传（与工具栏按钮一致）
+function sftpCtxMenu(hasSel) {
+  const items = [];
+  if (hasSel) {
+    items.push(
+      { label: "⬇ 下载", fn: () => $("btn-download").onclick() },
+      { label: "✎ 重命名", fn: () => $("btn-rename").onclick() },
+      { label: "🗑 删除", fn: () => $("btn-delete").onclick() },
+    );
+  }
+  items.push(
+    { label: "⟳ 刷新", fn: () => $("btn-refresh").onclick() },
+    { label: "⬆ 上传文件", fn: () => $("btn-upload").onclick() },
+    { label: "📁 上传目录", fn: () => $("btn-upload-dir").onclick() },
+  );
+  return items;
+}
+sftpList.oncontextmenu = (ev) => {
+  if (ev.target.closest && ev.target.closest(".sftp-row")) return;   // 行上有自己的菜单
+  ev.preventDefault();
+  ev.stopPropagation();
+  showCtx(ev.clientX, ev.clientY, sftpCtxMenu(false));
+};
+
 async function loadDir(path, target, quiet) {
   const s = target || curSession();
-  if (!s) { stSftp.textContent = "无活动会话"; return; }
-  if (s.local || s.serial) { if (activeId === s.id) stSftp.textContent = s.serial ? "串口会话不支持 SFTP" : "本地会话不支持 SFTP"; return; }
-  if (s.closed) { if (activeId === s.id) stSftp.textContent = "会话已断开，无法浏览"; return; }
+  if (!s) { setSftpBase("无活动会话"); return; }
+  if (s.local || s.serial) { if (activeId === s.id) setSftpBase(s.serial ? "串口会话不支持 SFTP" : "本地会话不支持 SFTP"); return; }
+  if (s.closed) { if (activeId === s.id) setSftpBase("会话已断开，无法浏览"); return; }
   if (s.sftpBusy) return;                 // 上一次读取还在路上，避免乱序覆盖
   s.sftpBusy = true;
-  if (activeId === s.id) stSftp.textContent = "读取目录中…";
+  if (activeId === s.id) setSftpBase("读取目录中…");
   try {
     const entries = await invoke("sftp_list", { id: s.id, path });
     s.curPath = path === "/" ? "/" : path.replace(/\/$/, "");
@@ -1509,10 +1847,10 @@ async function loadDir(path, target, quiet) {
       sftpPathInput.value = s.curPath;
       renderList(entries);
       renderSftpTime(s);
-      stSftp.textContent = `SFTP · ${s.curPath} (${entries.length} 项)`;
+      setSftpBase(`SFTP · ${s.curPath} (${entries.length} 项)`);
     }
   } catch (e) {
-    if (!quiet && activeId === s.id) stSftp.textContent = "读取失败: " + e;   // quiet：猜测路径失败（cd 目标不存在）不打扰
+    if (!quiet && activeId === s.id) setSftpBase("读取失败: " + e);   // quiet：猜测路径失败（cd 目标不存在）不打扰
   } finally {
     s.sftpBusy = false;
   }
@@ -1562,7 +1900,7 @@ async function autoRefreshDir(s) {
     if (activeId === s.id && !$("stab-sftp").hidden) {
       renderList(entries);
       renderSftpTime(s);
-      stSftp.textContent = `SFTP · ${s.curPath} (${entries.length} 项)`;
+      setSftpBase(`SFTP · ${s.curPath} (${entries.length} 项)`);
     }
   } catch {
     // 静默失败：会话可能刚好断开，等 ssh-closed 事件处理
@@ -1634,48 +1972,56 @@ $("btn-delete").onclick = async () => {
 async function downloadEntry(f) {
   const s = curSession();
   if (!s) return;
-  if (f.is_dir) { uiAlert("提示", "目录下载暂未实现，请下载单个文件"); return; }
-  const folder = await invoke("pick_folder", { title: "选择保存目录" });
+  // 先强制归位桥接窗口：系统文件夹对话框弹出/关闭时，若透明桥接窗口卡在覆盖态
+  // 会重新浮到最前，在软件外右键就会弹出 WebView2 默认菜单
+  invoke("drop_bridge_park").catch(() => {});
+  // 目录递归下载：后端自动识别，镜像整个目录树到本地同名子目录
+  const folder = await invoke("pick_folder", {
+    title: f.is_dir ? `选择保存目录（将在其下创建 ${f.name}/ 并递归下载）` : "选择保存目录",
+  });
   if (!folder) return;
   const local = folder.replace(/[\\/]+$/, "") + "\\" + f.name;
-  stProgress.textContent = `下载 ${f.name} …`;
+  stStatus(`下载 ${f.name} …`, false, true);
+  xferBegin();
   try {
     const n = await invoke("sftp_download", {
       id: s.id,
       remotePath: joinPath(s.curPath, f.name),
       localPath: local,
     });
-    stProgress.textContent = `已下载 ${f.name} (${fmtSize(n)})`;
+    stStatus(`已下载 ${f.name}${f.is_dir ? "（目录）" : ""} (${fmtSize(n)})`);
   } catch (e) {
-    stProgress.textContent = "";
-    uiAlert("下载失败", String(e));
+    stStatus(`下载 ${f.name} 失败：${e}`, true);
   }
+  xferEnd();
 }
 $("btn-download").onclick = () => {
   const s = curSession();
-  if (!s || !s.selEntry) { uiAlert("提示", "请先选中一个文件"); return; }
+  if (!s || !s.selEntry) { uiAlert("提示", "请先选中一个条目"); return; }
   downloadEntry(s.selEntry);
 };
 
 async function uploadOne(sessionId, localPath, remoteDir) {
   const name = localPath.replace(/^.*[\\/]/, "");
   const remote = joinPath(remoteDir, name);
-  stProgress.textContent = `上传 ${name} …`;
+  stStatus(`上传 ${name} …`, false, true);
+  xferBegin();   // 文件或目录均支持（后端自动识别，目录递归上传）
+  let ok = false;
   try {
     const n = await invoke("sftp_upload", { id: sessionId, localPath, remotePath: remote });
-    stProgress.textContent = `已上传 ${name} (${fmtSize(n)})`;
-    return true;
+    stStatus(`已上传 ${name} (${fmtSize(n)})`);
+    ok = true;
   } catch (e) {
-    stProgress.textContent = "";
-    uiAlert("上传失败", `上传 ${name} 失败：\n${e}`);
-    return false;
+    stStatus(`上传 ${name} 失败：${e}`, true);
   }
+  xferEnd();
+  return ok;
 }
 
 $("btn-upload").onclick = async () => {
   const s = curSession();
   if (!s || s.closed) { uiAlert("提示", "无可用会话"); return; }
-  const files = await invoke("pick_files", { title: "选择要上传的文件" });
+  const files = await invoke("pick_files", { title: "选择要上传的文件（文件夹请用「传目录」或直接拖入）" });
   if (!files || files.length === 0) return;
   busyUploading = true;
   for (const f of files) {
@@ -1685,43 +2031,115 @@ $("btn-upload").onclick = async () => {
   await loadDir(s.curPath);
 };
 
-// ---------------------------------------------------------------- 拖拽上传（Windows -> Linux，上传到当前会话目录）
-// 注意：tauri.conf.json 已设 dragDropEnabled:false（否则系统级拖放接管会禁用 HTML5 拖动，
-// 标签排序也失效），因此文件拖放改用 HTML5 DnD + webUtils.getPathForFile 取本地路径。
+// 传目录：选一个本地文件夹，递归上传整个目录树（后端在当前远程目录下创建同名目录）
+$("btn-upload-dir").onclick = async () => {
+  const s = curSession();
+  if (!s || s.closed) { uiAlert("提示", "无可用会话"); return; }
+  const folder = await invoke("pick_folder", { title: "选择要上传的文件夹（递归上传）" });
+  if (!folder) return;
+  busyUploading = true;
+  await uploadOne(s.id, folder, s.curPath);
+  busyUploading = false;
+  await loadDir(s.curPath);
+};
 
-// 从拖入的 File 对象取本地完整路径（Tauri webUtils；不可用时回退 Chromium 的 file.path）
-function filePathOf(file) {
-  try {
-    const p = window.__TAURI__?.webview?.webUtils?.getPathForFile?.(file);
-    if (p) return p;
-  } catch (_) {}
-  return file.path || "";
+// ---------------------------------------------------------------- 传输取消（上传/下载、单文件/目录通用）
+
+let xferBusy = 0;
+function xferBegin() { xferBusy++; $("btn-xfer-cancel").hidden = false; }
+function xferEnd() { xferBusy = Math.max(0, xferBusy - 1); if (xferBusy === 0) $("btn-xfer-cancel").hidden = true; }
+$("btn-xfer-cancel").onclick = () => {
+  const s = curSession();
+  stStatus("正在取消传输…", false, true);
+  if (s) invoke("sftp_transfer_cancel", { id: s.id }).catch(() => {});
+};
+
+// ---------------------------------------------------------------- 拖拽上传（Windows -> Linux，上传到当前会话目录）
+// 方案：主窗口保持 dragDropEnabled:false（HTML5 拖动/标签排序不受影响），但 WebView2 在该
+// 模式下拿不到拖入文件的真实路径（Tauri 2 已知限制）。因此配一个常驻屏幕外的透明桥接窗口
+// drop-bridge（dragDropEnabled:true）：检测到文件拖入 → 把它移到主窗口上方接管系统 drop，
+// 拿到真实路径后转发回来上传，随后桥接窗口归位屏幕外。文件与目录均支持（后端递归）。
+
+let dropArmed = false;      // 文件正在拖入（mask 显示中）
+let bridgeCovered = false;  // 桥接窗口已接管（此后主窗口收不到拖动事件，等桥接回报结果）
+let dropWatchdog = 0;       // 兜底定时器：桥接窗口一旦卡在覆盖态，必须自动归位
+
+function dropArm() {
+  if (dropArmed) return;
+  const s = curSession();
+  if (!s || s.closed) return;   // 无可用会话：不接管，drop 落回主窗口无动作
+  dropArmed = true;
+  $("drop-mask").hidden = false;
+  clearTimeout(dropWatchdog);
+  // 10s 内没收到桥接回报（例如在软件外释放、drag-leave 丢失）：强制归位，避免透明窗口一直盖在主窗口上
+  dropWatchdog = setTimeout(() => { if (dropArmed) dropDisarm(); }, 10000);
+  invoke("drop_bridge_cover").then(() => { bridgeCovered = true; }).catch(() => {
+    bridgeCovered = false;
+    dropDisarm();               // 接管失败：收起提示，回落到 HTML5 drop 兜底
+  });
 }
 
+function dropDisarm() {
+  clearTimeout(dropWatchdog);
+  dropArmed = false;
+  bridgeCovered = false;
+  $("drop-mask").hidden = true;
+  invoke("drop_bridge_park").catch(() => {});
+}
+
+window.addEventListener("dragenter", (ev) => {
+  if (!ev.dataTransfer || ![...ev.dataTransfer.types].includes("Files")) return;
+  ev.preventDefault();
+  dropArm();
+});
 window.addEventListener("dragover", (ev) => {
   if (!ev.dataTransfer || ![...ev.dataTransfer.types].includes("Files")) return;
-  ev.preventDefault();               // 否则 WebView 会直接打开文件
-  if (typeof activeId === "number") $("drop-mask").hidden = false;
+  ev.preventDefault();
+  dropArm();
 });
+// 桥接未接管时拖出窗口：直接复位（已接管则等桥接回报，不能在此复位否则会来回抖动）
 window.addEventListener("dragleave", (ev) => {
-  if (ev.relatedTarget === null) $("drop-mask").hidden = true;
+  if (ev.relatedTarget === null && dropArmed && !bridgeCovered) dropDisarm();
 });
+// 主窗口失焦/拖动结束时兜底归位（含拖到软件外释放的情况）
+window.addEventListener("blur", () => { if (dropArmed) dropDisarm(); });
+window.addEventListener("dragend", () => { if (dropArmed) dropDisarm(); });
+
+// 桥接窗口回报：拿到真实路径 → 上传；拖出/取消 → 复位
+listen("drop-paths", async (e) => {
+  const paths = e.payload || [];
+  dropDisarm();
+  const s = curSession();
+  if (!s || s.closed || !paths.length) return;
+  busyUploading = true;
+  appendTerm(`\n=== 拖入 ${paths.length} 个条目，开始上传到 ${s.curPath} ===\n`);
+  for (const p of paths) {
+    await uploadOne(s.id, p, s.curPath);
+  }
+  busyUploading = false;
+  await loadDir(s.curPath);
+});
+listen("drop-cancel", () => dropDisarm());
+
+// 兜底：桥接未就位时 drop 落回主窗口。HTML5 DnD 大概率拿不到路径，尽力而为并给出提示
 window.addEventListener("drop", async (ev) => {
-  $("drop-mask").hidden = true;
   if (!ev.dataTransfer) return;
   const files = [...ev.dataTransfer.files];
-  const isTabDrag = dragTabId !== null;
   if (!files.length) {               // 标签排序等内部拖动，不拦截
-    if (isTabDrag) ev.preventDefault();
+    if (dragTabId !== null) ev.preventDefault();
     return;
   }
-  ev.preventDefault();
+  ev.preventDefault();               // 否则 WebView 会直接打开文件
+  if (dropArmed) dropDisarm();
   const s = curSession();
   if (!s || s.closed) return;
   const paths = files.map(filePathOf).filter(Boolean);
-  if (!paths.length) return;
+  if (!paths.length) {
+    stStatus("未能获取拖入文件的本地路径，请改用工具栏「上传」按钮", true);
+    return;
+  }
   busyUploading = true;
-  appendTerm(`\n=== 拖入 ${paths.length} 个文件，开始上传到 ${s.curPath} ===\n`);
+  appendTerm(`\n=== 拖入 ${paths.length} 个条目，开始上传到 ${s.curPath} ===\n`);
   for (const p of paths) {
     await uploadOne(s.id, p, s.curPath);
   }
@@ -1804,6 +2222,32 @@ function activateSideTab(name, skipAutoLoad) {
 const CMD_KEY = "quick_cmds";
 const CMD_GROUP_KEY = "cmd_groups";
 
+// 命令图标候选（添加/编辑命令时点选）
+const CMD_ICONS = ["⚡", "🔍", "📂", "📋", "💾", "🔄", "🌐", "📊", "🐧", "🐳", "🛠", "🧪", "📝", "🔑", "🚀", "🔥", "📡", "⏱", "✅", "❌", "⭐", "💡", "🧰", "🖥", "💻", "🔌", "☕", "🎯", "🧹", "📦"];
+
+// 根据命令内容推断图标（无自定义图标时用），让每条命令都有直观标识
+function inferCmdIcon(cmd) {
+  const s = String(cmd || "").toLowerCase();
+  if (/^\s*(tail\s+-f|tailf|less|more|cat)\b/.test(s)) return "📋";
+  if (/^\s*(grep|rg|ack|awk|sed|find|locate)\b/.test(s)) return "🔍";
+  if (/^\s*(cd|ls|ll|la|pwd|tree|mkdir|rmdir)\b/.test(s)) return "📂";
+  if (/^\s*(git)\b/.test(s)) return "🔄";
+  if (/^\s*(docker|kubectl|podman|helm)\b/.test(s)) return "🐳";
+  if (/^\s*(top|htop|ps|free|df|du|vmstat|iostat|netstat|ss)\b/.test(s)) return "📊";
+  if (/^\s*(ping|curl|wget|ssh|scp|rsync|nc|telnet|nslookup)\b/.test(s)) return "🌐";
+  if (/^\s*(systemctl|service|reboot|shutdown)\b/.test(s)) return "⚙️";
+  if (/^\s*(vim|vi|nano|emacs)\b/.test(s)) return "📝";
+  if (/\b(rm|mv|cp|chmod|chown|chgrp)\b/.test(s)) return "🛠";
+  if (/\b(python|pip|node|npm|yarn|pnpm|cargo|make|gcc|cmake)\b/.test(s)) return "🧪";
+  if (/^\s*(sudo|su|passwd|useradd)\b/.test(s)) return "🔑";
+  if (/^\s*(tar|zip|unzip|gzip|7z)\b/.test(s)) return "📦";
+  if (/^\s*(clear|cls)\b/.test(s)) return "🧹";
+  return "⚡";
+}
+
+// 显示用图标：自定义优先，否则按命令内容推断
+function cmdIcon(c) { return c.icon || inferCmdIcon(c.cmd); }
+
 function loadCmds() {
   try {
     const list = JSON.parse(localStorage.getItem(CMD_KEY) || "[]");
@@ -1814,6 +2258,7 @@ function loadCmds() {
       group: c.group || "default",
       auto: c.auto !== false,
       interval: Number.isFinite(+c.interval) && +c.interval >= 0 ? +c.interval : 1000,
+      icon: c.icon || "",
     }));
   } catch (e) { return []; }
 }
@@ -1836,6 +2281,75 @@ function loadCmdGroups() {
 
 function saveCmdGroups(g) { localStorage.setItem(CMD_GROUP_KEY, JSON.stringify(g)); }
 
+// 导出单个命令组：把组内命令（含图标/备注/间隔/自动执行）打包为 JSON 文件
+async function exportCmdGroup(g) {
+  try {
+    const cmds = loadCmds().filter((c) => (c.group || "default") === g.id);
+    if (!cmds.length) { stNotify("该分组暂无命令可导出", true); return; }
+    const payload = {
+      type: "smartxterm-cmd-group",
+      version: 1,
+      group: g.name,
+      exportedAt: new Date().toISOString(),
+      commands: cmds,
+    };
+    const safe = (g.name || "group").replace(/[\\/:*?"<>|]/g, "_");
+    const path = await invoke("pick_save_path", {
+      defaultName: `cmd-group-${safe}.json`,
+      title: `导出命令分组「${g.name}」`,
+    });
+    if (!path) return;
+    await invoke("save_text_file", { path, content: JSON.stringify(payload, null, 2) });
+    stNotify(`已导出 ${cmds.length} 条命令 → ${path}`, false)
+  } catch (e) {
+    stNotify(`导出失败：${e}`, true);
+  }
+}
+
+// 导入命令到指定分组：读取 JSON，校验后合并（按 group+cmd 去重），保留组内原有命令
+async function importCmdGroup(g) {
+  try {
+    const files = await invoke("pick_files", { title: `选择要导入「${g.name}」的命令 JSON` });
+    if (!files || !files.length) return;
+    const raw = await invoke("read_text_file", { path: files[0] });
+    let data;
+    try { data = JSON.parse(raw); } catch {
+      stNotify("导入失败：文件不是有效的 JSON", true); return;
+    }
+    // 支持三种格式：导出的完整对象 / 命令数组 / {commands:[...]}
+    let arr = null;
+    if (Array.isArray(data)) arr = data;
+    else if (data && Array.isArray(data.commands)) arr = data.commands;
+    if (!arr) {
+      stNotify("导入失败：JSON 格式不正确（应为命令数组或含 commands 字段）", true);
+      return;
+    }
+    const norm = arr.filter((c) => c && typeof c.cmd === "string" && c.cmd.trim()).map((c) => ({
+      remark: c.remark != null ? c.remark : (c.name || ""),
+      cmd: c.cmd,
+      group: g.id,
+      auto: c.auto !== false,
+      interval: Number.isFinite(+c.interval) && +c.interval >= 0 ? +c.interval : 1000,
+      icon: c.icon || "",
+    }));
+    if (!norm.length) { stNotify("导入失败：未找到有效命令（需含 cmd 字段）", true); return; }
+    const list = loadCmds();
+    const seen = new Set(list.map((c) => `${c.group}\u0000${c.cmd}`));
+    let added = 0, dup = 0;
+    for (const c of norm) {
+      const key = `${c.group}\u0000${c.cmd}`;
+      if (seen.has(key)) { dup++; continue; }
+      seen.add(key); list.push(c); added++;
+    }
+    saveCmds(list);
+    renderCmds();
+    renderCmdBar();
+    stNotify(`导入到「${g.name}」：新增 ${added} 条，跳过重复 ${dup} 条`, false)
+  } catch (e) {
+    stNotify(`导入失败：${e}`, true);
+  }
+}
+
 // 显示文本：有备注显示备注，否则显示命令本身
 function cmdLabel(c) { return c.remark || c.cmd; }
 
@@ -1855,8 +2369,7 @@ async function runGroupBatch(gid, gname) {
   if (batchRunning) return;
   const s = curSession();
   if (!s || s.closed) {
-    stConn.textContent = "批量执行：请先连接一个会话";
-    setTimeout(showStatus, 2000);
+    stNotify("批量执行：请先连接一个会话", true)
     return;
   }
   const cmds = loadCmds().filter((c) => (c.group || "default") === gid);
@@ -1865,7 +2378,7 @@ async function runGroupBatch(gid, gname) {
   try {
     for (let i = 0; i < cmds.length; i++) {
       const c = cmds[i];
-      stConn.textContent = `批量执行「${gname}」 ${i + 1}/${cmds.length}：${cmdLabel(c)}`;
+      stNotify(`批量执行「${gname}」 ${i + 1}/${cmds.length}：${cmdLabel(c)}`, false, true)
       runCmd(c);
       if (i < cmds.length - 1) {           // 最后一条不用再等
         const it = Number(c.interval);
@@ -1877,15 +2390,175 @@ async function runGroupBatch(gid, gname) {
   } finally {
     batchRunning = false;
     showStatus();
+    stNotify(`批量执行完成：${gname}（${cmds.length} 条）`);
   }
 }
+
+// 导出全部快捷命令：分组 + 全部命令（含图标等字段）打包为 JSON 备份文件
+async function exportAllCmds() {
+  try {
+    const groups = loadCmdGroups();
+    const cmds = loadCmds();
+    if (!cmds.length && groups.length <= 1) { stNotify("暂无快捷命令可导出", true); return; }
+    const payload = {
+      type: "smartxterm-quickcmds-backup",
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      groups,
+      commands: cmds,
+    };
+    const path = await invoke("pick_save_path", {
+      defaultName: "smartxterm_quickcmds.json",
+      title: "导出全部快捷命令",
+    });
+    if (!path) return;
+    await invoke("save_text_file", { path, content: JSON.stringify(payload, null, 2) });
+    stNotify(`已导出 ${groups.length} 个分组 / ${cmds.length} 条命令 → ${path}`, false)
+  } catch (e) {
+    stNotify(`导出失败：${e}`, true);
+  }
+}
+
+// 导入全部快捷命令：读取备份，弹窗让用户选"合并"或"覆盖"，支持完整备份/单组/纯数组三种格式
+async function importAllCmds() {
+  try {
+    const files = await invoke("pick_files", { title: "选择快捷命令备份 JSON" });
+    if (!files || !files.length) return;
+    const raw = await invoke("read_text_file", { path: files[0] });
+    let data;
+    try { data = JSON.parse(raw); } catch {
+      stNotify("导入失败：文件不是有效的 JSON", true); return;
+    }
+    // 解析：完整备份 {groups,commands} / 单组 {commands} / 纯数组
+    let groups = null, cmds = null;
+    if (Array.isArray(data)) {
+      cmds = data;
+    } else if (data && Array.isArray(data.commands)) {
+      cmds = data.commands;
+      groups = Array.isArray(data.groups) ? data.groups : null;
+    } else {
+      stNotify("导入失败：JSON 格式不正确（应为命令数组或含 commands 字段）", true);
+      return;
+    }
+    const normCmds = cmds.filter((c) => c && typeof c.cmd === "string" && c.cmd.trim()).map((c) => ({
+      remark: c.remark != null ? c.remark : (c.name || ""),
+      cmd: c.cmd,
+      group: c.group || "default",
+      auto: c.auto !== false,
+      interval: Number.isFinite(+c.interval) && +c.interval >= 0 ? +c.interval : 1000,
+      icon: c.icon || "",
+    }));
+    if (!normCmds.length) { stNotify("导入失败：未找到有效命令", true); return; }
+
+    // 选择导入模式：合并（保留现有，去重追加）/ 覆盖（清空后导入）
+    const mode = await uiDialog({
+      title: "导入全部快捷命令",
+      message: `备份含 ${normCmds.length} 条命令${groups ? `、${groups.length} 个分组` : ""}。\n请选择导入方式：`,
+      okText: "确定", cancel: true,
+      select: {
+        label: "导入方式：",
+        options: [
+          { value: "merge", label: "合并（保留现有，自动去重）" },
+          { value: "replace", label: "覆盖（清空现有，仅保留备份）" },
+        ],
+        value: "merge",
+      },
+    });
+    if (mode === false || mode === null) return;
+    const replace = mode.group === "replace";
+
+    if (replace) {
+      // 覆盖：分组用备份的（无备份分组则用默认），命令全量替换
+      let gs = groups ? groups.filter((g) => g && g.id).map((g) => ({
+        id: g.id, name: g.name || g.id, collapsed: !!g.collapsed,
+      })) : [];
+      if (!gs.some((g) => g.id === "default")) gs.unshift({ id: "default", name: "默认", collapsed: false });
+      // 命令里引用了但备份分组里没有的 group，补一个占位分组
+      const gids = new Set(gs.map((g) => g.id));
+      for (const c of normCmds) {
+        if (!gids.has(c.group)) { gs.push({ id: c.group, name: c.group, collapsed: false }); gids.add(c.group); }
+      }
+      saveCmdGroups(gs);
+      saveCmds(normCmds);
+      stNotify(`已覆盖导入：${gs.length} 个分组 / ${normCmds.length} 条命令`, false)
+    } else {
+      // 合并：分组按 id 去重追加（default 始终保留）；命令按 group+cmd 去重追加
+      const gs = loadCmdGroups();
+      const gids = new Set(gs.map((g) => g.id));
+      let gAdded = 0;
+      if (groups) {
+        for (const g of groups) {
+          if (!g || !g.id || gids.has(g.id)) continue;
+          gs.push({ id: g.id, name: g.name || g.id, collapsed: !!g.collapsed });
+          gids.add(g.id); gAdded++;
+        }
+      }
+      for (const c of normCmds) {
+        if (!gids.has(c.group)) { gs.push({ id: c.group, name: c.group, collapsed: false }); gids.add(c.group); gAdded++; }
+      }
+      if (gAdded) saveCmdGroups(gs);
+      const list = loadCmds();
+      const seen = new Set(list.map((c) => `${c.group}\u0000${c.cmd}`));
+      let added = 0, dup = 0;
+      for (const c of normCmds) {
+        const key = `${c.group}\u0000${c.cmd}`;
+        if (seen.has(key)) { dup++; continue; }
+        seen.add(key); list.push(c); added++;
+      }
+      saveCmds(list);
+      stNotify(`合并导入：新增 ${added} 条（跳过重复 ${dup} 条）/ 新增 ${gAdded} 个分组`, false)
+    }
+    renderCmds();
+    renderCmdBar();
+  } catch (e) {
+    stNotify(`导入失败：${e}`, true);
+  }
+}
+
+$("btn-cmd-export-all").onclick = () => exportAllCmds();
+$("btn-cmd-import-all").onclick = () => importAllCmds();
 
 // 终端下方快捷命令条：按分组分簇显示，分组名可点击展开/收起（默认展开默认分组），
 // 按钮过多时可横向拖动滚动，两端有 ◀▶ 滑动按钮
 let barOpenState = null; // 命令条分组展开状态；null = 未初始化（首次渲染时：默认分组展开，其余收起）
 let barScrollTo = null;  // 重渲染后的滚动目标：{gid} 滚到该分组起始处；{keep,left} 保持原滚动位置
 
+// 快捷命令自定义提示：系统原生 title 固定出现在鼠标下方，会被指针挡住；
+// 这里改成跟随鼠标、优先显示在鼠标正上方的浮层（pointer-events:none，不影响点击/拖动）
+let cmdTipEl = null;
+function ensureCmdTip() {
+  if (!cmdTipEl) {
+    cmdTipEl = document.createElement("div");
+    cmdTipEl.id = "cmd-tip";
+    cmdTipEl.hidden = true;
+    document.body.appendChild(cmdTipEl);
+  }
+  return cmdTipEl;
+}
+function hideCmdTip() { if (cmdTipEl) cmdTipEl.hidden = true; }
+function positionCmdTip(ev) {
+  const tip = cmdTipEl;
+  if (!tip || tip.hidden) return;
+  const w = tip.offsetWidth, h = tip.offsetHeight;
+  let x = ev.clientX - w / 2;                        // 水平居中于鼠标
+  let y = ev.clientY - h - 12;                       // 默认在鼠标上方
+  if (y < 4) y = ev.clientY + 22;                    // 顶部空间不足时才落到下方
+  x = Math.max(4, Math.min(x, window.innerWidth - w - 4));
+  y = Math.max(4, Math.min(y, window.innerHeight - h - 4));
+  tip.style.left = `${x}px`;
+  tip.style.top = `${y}px`;
+}
+function showCmdTip(el, ev) {
+  const tip = ensureCmdTip();
+  const text = el.dataset.tip || "";
+  if (!text) { tip.hidden = true; return; }
+  tip.textContent = text;
+  tip.hidden = false;
+  positionCmdTip(ev);
+}
+
 function renderCmdBar() {
+  hideCmdTip();
   const bar = $("cmd-bar");
   bar.innerHTML = "";
   const list = loadCmds();
@@ -1894,18 +2567,12 @@ function renderCmdBar() {
   if (list.length === 0) return;
 
   if (barOpenState === null) {
+    const saved = ssGet(SS_SCROLL.open, null);
     barOpenState = {};
-    for (const g of groups) barOpenState[g.id] = g.id === "default";
+    for (const g of groups) barOpenState[g.id] = saved && typeof saved === "object"
+      ? !!saved[g.id] : g.id === "default";
   }
   const isOpen = (g) => !!barOpenState[g.id];
-
-  const left = document.createElement("button");
-  left.id = "cb-left";
-  left.className = "cb-arrow";
-  left.textContent = "◀";
-  left.title = "向左滚动";
-  left.onclick = () => $("cb-scroll").scrollBy({ left: -160, behavior: "smooth" });
-  bar.appendChild(left);
 
   const scroll = document.createElement("div");
   scroll.id = "cb-scroll";
@@ -1932,6 +2599,7 @@ function renderCmdBar() {
         barOpenState = {};
         barOpenState[g.id] = true;
       }
+      ssSet(SS_SCROLL.open, barOpenState);
       renderCmdBar();
     };
     seg.appendChild(gname);
@@ -1939,41 +2607,27 @@ function renderCmdBar() {
       for (const c of items) {
         const b = document.createElement("button");
         b.className = "cmd-btn" + (c.auto === false ? " manual" : "");
-        b.textContent = cmdLabel(c);
-        b.title = c.auto === false ? `${c.cmd}\n(手动执行：仅输入不回车)` : c.cmd;
-        b.onclick = () => runCmd(c);
+        const ico = document.createElement("span");
+        ico.className = "cmd-btn-icon";
+        ico.textContent = cmdIcon(c);
+        b.appendChild(ico);
+        b.appendChild(document.createTextNode(cmdLabel(c)));
+        b.dataset.tip = c.auto === false ? `${c.cmd}\n(手动执行：仅输入不回车)` : c.cmd;
+        b.addEventListener("mouseenter", (ev) => showCmdTip(b, ev));
+        b.addEventListener("mousemove", positionCmdTip);
+        b.addEventListener("mouseleave", hideCmdTip);
+        b.onclick = () => { hideCmdTip(); runCmd(c); };
         seg.appendChild(b);
       }
     }
     scroll.appendChild(seg);
   }
   bar.appendChild(scroll);
-
-  const right = document.createElement("button");
-  right.id = "cb-right";
-  right.className = "cb-arrow";
-  right.textContent = "▶";
-  right.title = "向右滚动";
-  right.onclick = () => $("cb-scroll").scrollBy({ left: 160, behavior: "smooth" });
-  bar.appendChild(right);
-
-  // 按住拖动横向滚动；拖动过的松手瞬间抑制误触按钮点击
-  let down = false, dragX = 0, dragLeft = 0, moved = false;
-  scroll.addEventListener("pointerdown", (ev) => { down = true; moved = false; dragX = ev.clientX; dragLeft = scroll.scrollLeft; });
-  scroll.addEventListener("pointermove", (ev) => {
-    if (!down) return;
-    if (Math.abs(ev.clientX - dragX) > 4) moved = true;
-    scroll.scrollLeft = dragLeft - (ev.clientX - dragX);
-  });
-  const endDrag = () => { down = false; setTimeout(() => { moved = false; }, 0); };
-  scroll.addEventListener("pointerup", endDrag);
-  scroll.addEventListener("pointerleave", endDrag);
-  scroll.addEventListener("click", (ev) => {
-    if (moved) { ev.stopPropagation(); ev.preventDefault(); }
-  }, true);
+  scroll.addEventListener("pointerdown", hideCmdTip);
+  bindBarDrag(scroll, (left) => ssSet(SS_SCROLL.cmds, left));
 
   // 展开/收起分组重渲染后的滚动定位：优先滚到刚展开分组的起始处，
-  // 避免宽分组重渲染后跳回最左侧、还得手动按 ▶ 找回来
+  // 否则恢复本次运行期间记住的拖动位置（刷新/重渲染不丢失）
   if (barScrollTo) {
     const target = barScrollTo;
     barScrollTo = null;
@@ -1985,6 +2639,9 @@ function renderCmdBar() {
     } else {
       scroll.scrollLeft = target.left;
     }
+  } else {
+    const savedLeft = ssGet(SS_SCROLL.cmds, 0);
+    if (typeof savedLeft === "number" && savedLeft > 0) scroll.scrollLeft = savedLeft;
   }
 }
 
@@ -2041,7 +2698,9 @@ function renderCmds() {
       ev.preventDefault();
       ev.stopPropagation();
       showCtx(ev.clientX, ev.clientY, [
-        { label: "✎ 重命名分组", fn: () => head.querySelector(".grp-edit").onclick(ev) },
+        { label: "📤 导出此组命令", fn: () => exportCmdGroup(g) },
+        { label: "📥 导入到此组", fn: () => importCmdGroup(g) },
+        { label: "✎ 重命名分组", sep: true, fn: () => head.querySelector(".grp-edit").onclick(ev) },
         ...(g.id === "default" ? [] : [{ label: "🗑 删除分组", fn: () => del.onclick(ev) }]),
       ]);
     };
@@ -2057,6 +2716,7 @@ function renderCmds() {
         // 紧凑单行：显示名（备注优先）+ 手动标记 + 删除
         item.innerHTML = `
           <div class="cmd-head">
+            <span class="cmd-icon" title="命令图标（右键可更换）">${esc(cmdIcon(c))}</span>
             <span class="cmd-name">${esc(cmdLabel(c))}</span>
             ${c.auto === false ? '<span class="cmd-tag" title="手动执行：仅输入不回车">手动</span>' : ""}
             <span class="side-x" title="删除">×</span>
@@ -2077,6 +2737,12 @@ function renderCmds() {
           const gs = loadCmdGroups();
           const cur = c.group || "default";
           const entries = [
+            { label: "🎨 更换图标", fn: async () => {
+                const picked = await uiPickIcon(c.icon || "");
+                if (picked === null) return;
+                const l = loadCmds();
+                if (l[i]) { l[i].icon = picked; saveCmds(l); renderCmds(); renderCmdBar(); }
+              } },
             { label: "✎ 编辑备注", fn: async () => {
                 const r = await uiPrompt("编辑备注", c.remark || "", `命令：${c.cmd}\n终端下方显示备注，留空则显示命令本身`);
                 if (r === null) return;
@@ -2088,7 +2754,7 @@ function renderCmds() {
                   `命令：${cmdLabel(c)}\n批量执行时本条执行后等待的时间（毫秒），单条点击执行时忽略`);
                 if (r === null) return;
                 const n = Number(r.trim());
-                if (!Number.isFinite(n) || n < 0) { stConn.textContent = "间隔无效：请输入不小于 0 的数字"; setTimeout(showStatus, 2000); return; }
+                if (!Number.isFinite(n) || n < 0) { stNotify("间隔无效：请输入不小于 0 的数字", true); return; }
                 const l = loadCmds();
                 if (l[i]) { l[i].interval = Math.round(n); saveCmds(l); renderCmds(); renderCmdBar(); }
               } },
@@ -2140,23 +2806,16 @@ $("btn-grp-cmd-add").onclick = async () => {
 $("btn-cmd-add").onclick = async () => {
   // 单弹窗：命令内容 + 备注（可选） + 添加到分组 + 自动执行勾选（默认勾选）
   const gs = loadCmdGroups();
-  const r = await uiDialog({
+  const r = await uiPickCmdDialog({
     title: "添加快捷命令",
-    input: true, cancel: true,
-    message: "输入命令内容：",
-    placeholder: "如: tail -f /var/log/syslog",
-    input2: { placeholder: "备注（可选）：终端下方按钮优先显示备注，留空显示命令" },
-    number: { label: "执行后间隔(ms)：批量执行时等待该时间再执行下一条", value: 1000, placeholder: "1000" },
-    select: {
-      label: "添加到分组：",
-      options: gs.map((g) => ({ value: g.id, label: g.name })),
-      value: "default",
-    },
-    checkbox: { label: " 自动执行（发送后自动回车）", checked: true },
+    input2ph: "备注（可选）：终端下方按钮优先显示备注，留空显示命令",
+    numValue: 1000,
+    groups: gs,
+    checked: true,
   });
   if (r === null || !r.text) return;
   const list = loadCmds();
-  list.push({ remark: r.text2 || "", cmd: r.text, group: r.group || "default", auto: r.checked, interval: r.num });
+  list.push({ remark: r.text2 || "", cmd: r.text, group: r.group || "default", auto: r.checked, interval: r.num, icon: r.icon || "" });
   saveCmds(list);
   renderCmds();
   renderCmdBar();
@@ -2165,6 +2824,7 @@ $("btn-cmd-add").onclick = async () => {
 $("menu-opt").onclick = (ev) => {
   const drop = $("menu-opt").querySelector(".menu-drop");
   drop.hidden = !drop.hidden;
+  $("menu-tools").querySelector(".menu-drop").hidden = true;
   $("menu-help").querySelector(".menu-drop").hidden = true;
   $("menu-view").querySelector(".menu-drop").hidden = true;
   ev.stopPropagation();
@@ -2172,6 +2832,7 @@ $("menu-opt").onclick = (ev) => {
 $("menu-help").onclick = (ev) => {
   const drop = $("menu-help").querySelector(".menu-drop");
   drop.hidden = !drop.hidden;
+  $("menu-tools").querySelector(".menu-drop").hidden = true;
   $("menu-opt").querySelector(".menu-drop").hidden = true;
   $("menu-view").querySelector(".menu-drop").hidden = true;
   ev.stopPropagation();
@@ -2179,13 +2840,482 @@ $("menu-help").onclick = (ev) => {
 $("menu-view").onclick = (ev) => {
   const drop = $("menu-view").querySelector(".menu-drop");
   drop.hidden = !drop.hidden;
+  $("menu-tools").querySelector(".menu-drop").hidden = true;
   $("menu-opt").querySelector(".menu-drop").hidden = true;
   $("menu-help").querySelector(".menu-drop").hidden = true;
   ev.stopPropagation();
 };
+// 关键词高亮开关：入口在「选项 → 终端外观」弹窗里（dlg-kw 勾选框）
+function setKwHighlight(on) {
+  kwPrefOn = !!on;
+  localStorage.setItem(KW_PREF_KEY, kwPrefOn ? "1" : "0");
+}
 $("mi-pane-1").onclick = () => setPaneMode(1);
 $("mi-pane-2").onclick = () => setPaneMode(2);
 $("mi-pane-4").onclick = () => setPaneMode(4);
+
+// ---------------------------------------------------------------- 工具菜单（局域网文件服务：HTTP/FTP/TFTP）
+
+$("menu-tools").onclick = (ev) => {
+  const drop = $("menu-tools").querySelector(".menu-drop");
+  drop.hidden = !drop.hidden;
+  for (const id of ["menu-opt", "menu-view", "menu-help"]) {
+    $(id).querySelector(".menu-drop").hidden = true;
+  }
+  refreshToolBadges();
+  ev.stopPropagation();
+};
+
+// 工具元信息：默认端口 / 访问地址模板（debug 类无地址模板，弹窗自带日志区）
+const TOOL_META = {
+  http: { title: "HTTP 文件服务器", port: 8080, url: (ip, port) => `http://${ip}:${port}/` },
+  ftp:  { title: "FTP 服务器",      port: 2121, url: (ip, port) => `ftp://${ip}:${port}` },
+  tftp: { title: "TFTP 服务器",     port: 69,   url: (ip, port) => `${ip}:${port}（UDP）` },
+  tcpudp:    { title: "TCP/UDP 调试助手", port: 9000, debug: true },
+  netserial: { title: "串口网络透传",     port: 9001, debug: true },
+  "modbus-tcp-server": { title: "Modbus TCP 服务器", port: 502,  debug: true },
+  "modbus-rtu-slave":  { title: "Modbus RTU 从站",   port: 0,    debug: true },
+};
+const FILE_TOOLS = ["http", "ftp", "tftp"];
+
+let toolStatusCache = {};   // kind → { kind, running, addr, started, error }
+
+async function refreshToolStatus() {
+  const list = await invoke("tool_status").catch(() => []);
+  toolStatusCache = {};
+  for (const st of list || []) toolStatusCache[st.kind] = st;
+  return toolStatusCache;
+}
+
+// 菜单运行标记：三级条目逐项绿点，分组绿点 = 组内任一服务运行中
+function refreshToolBadges() {
+  refreshToolStatus().then(() => {
+    const grp = (kinds, dotId) => {
+      const on = (k) => toolStatusCache[k] && toolStatusCache[k].running;
+      const g = $(dotId);
+      if (g) g.hidden = !kinds.some(on);
+      for (const k of kinds) {
+        const d = $("tool-dot-" + k);
+        if (d) d.hidden = !on(k);
+      }
+    };
+    grp(FILE_TOOLS, "mg-fs-dot");
+    grp(["tcpudp", "netserial"], "mg-net-dot");
+    grp(["modbus-tcp-server", "modbus-rtu-slave"], "mg-proto-dot");
+  }).catch(() => {});
+}
+
+function toolCfgKey(kind) { return "tool_cfg_" + kind; }
+
+function loadToolCfg(kind) {
+  try {
+    const c = JSON.parse(localStorage.getItem(toolCfgKey(kind)) || "null");
+    if (c) return c;
+  } catch { /* 落默认 */ }
+  if (kind === "tcpudp") {
+    return { bind: "0.0.0.0", port: 9000, mode: "tcp-server", remote: "" };
+  }
+  if (kind === "netserial") {
+    return { bind: "0.0.0.0", port: 9001, serialPort: "", baud: 115200 };
+  }
+  if (kind === "modbus-tcp-server") {
+    return { bind: "0.0.0.0", port: 502, slave: 1, regs: "" };
+  }
+  if (kind === "modbus-rtu-slave") {
+    return { serialPort: "", baud: 9600, slave: 1, regs: "" };
+  }
+  return {
+    root: "", bind: "0.0.0.0", port: TOOL_META[kind].port,
+    allowUpload: kind === "http", qr: true,
+    username: "", password: "", passiveStart: 50000, passiveEnd: 50100,
+  };
+}
+
+// IP 下拉：0.0.0.0（全部网卡）→ 各真实网卡 IP → 127.0.0.1（仅本机）
+async function fillToolBind(sel, cur) {
+  let ifs = [];
+  try { ifs = await invoke("net_interfaces") || []; } catch { /* 静默 */ }
+  const opts = ['<option value="0.0.0.0">0.0.0.0（全部网卡）</option>'];
+  const nicIps = ifs.filter((i) => !i.loopback).map((i) => i.ip);
+  for (const i of ifs) {
+    if (!i.loopback) opts.push(`<option value="${esc(i.ip)}">${esc(i.name)} · ${esc(i.ip)}</option>`);
+  }
+  if (!nicIps.includes("127.0.0.1")) {
+    opts.push('<option value="127.0.0.1">127.0.0.1（仅本机）</option>');
+  }
+  sel.innerHTML = opts.join("");
+  sel.value = cur || "0.0.0.0";
+  if (sel.value !== cur) sel.value = "0.0.0.0";   // 历史选择的 IP 已不在本机 → 回退
+}
+
+function showToolErr(msg) {
+  const el = $("tool-err");
+  if (!el) return;
+  el.textContent = msg;
+  el.hidden = !msg;
+}
+
+function collectToolCfg(kind) {
+  if (kind === "tcpudp") {
+    return {
+      bind: $("tool-bind").value || "0.0.0.0",
+      port: parseInt($("tool-port").value) || 9000,
+      mode: $("tool-mode").value || "tcp-server",
+      remote: $("tool-remote").value.trim(),
+    };
+  }
+  if (kind === "netserial") {
+    return {
+      bind: $("tool-bind").value || "0.0.0.0",
+      port: parseInt($("tool-port").value) || 9001,
+      serialPort: $("tool-com").value || "",
+      baud: parseInt($("tool-baud").value) || 115200,
+    };
+  }
+  if (kind === "modbus-tcp-server") {
+    return {
+      bind: $("tool-bind").value || "0.0.0.0",
+      port: parseInt($("tool-port").value) || 502,
+      slave: parseInt($("tool-slave").value) || 1,
+      regs: $("tool-regs").value.trim(),
+    };
+  }
+  if (kind === "modbus-rtu-slave") {
+    return {
+      serialPort: $("tool-com").value || "",
+      baud: parseInt($("tool-baud").value) || 9600,
+      slave: parseInt($("tool-slave").value) || 1,
+      regs: $("tool-regs").value.trim(),
+    };
+  }
+  const meta = TOOL_META[kind];
+  return {
+    root: $("tool-root").value.trim(),
+    bind: $("tool-bind").value || "0.0.0.0",
+    port: parseInt($("tool-port").value) || meta.port,
+    allowUpload: kind === "http" ? $("tool-up").checked : false,
+    qr: kind === "http" ? $("tool-qr").checked : false,
+    username: kind !== "tftp" ? $("tool-user").value.trim() : "",
+    password: kind !== "tftp" ? $("tool-pass").value : "",
+    passiveStart: kind === "ftp" ? (parseInt($("tool-pstart").value) || 50000) : 50000,
+    passiveEnd: kind === "ftp" ? (parseInt($("tool-pend").value) || 50100) : 50100,
+  };
+}
+
+// 启动参数：文件服务与网络调试两类字段不同
+function toolStartParams(kind, cfg) {
+  const base = {
+    root: cfg.root || "", bind: cfg.bind || "0.0.0.0", port: cfg.port,
+    allowUpload: !!cfg.allowUpload, qr: !!cfg.qr,
+    username: cfg.username || null, password: cfg.password || null,
+    passiveStart: cfg.passiveStart || 50000, passiveEnd: cfg.passiveEnd || 50100,
+  };
+  if (kind === "tcpudp") {
+    return { ...base, mode: cfg.mode || "tcp-server", remote: cfg.remote || null };
+  }
+  if (kind === "netserial") {
+    return { ...base, serialPort: cfg.serialPort || null, baud: cfg.baud || 115200 };
+  }
+  if (kind === "modbus-tcp-server") {
+    return { ...base, slave: cfg.slave || 1, regs: cfg.regs || null };
+  }
+  if (kind === "modbus-rtu-slave") {
+    return { ...base, serialPort: cfg.serialPort || null, baud: cfg.baud || 9600, slave: cfg.slave || 1, regs: cfg.regs || null };
+  }
+  return base;
+}
+
+// 启动 / 停止（按钮文案与状态卡随运行状态切换）
+async function toolToggle(kind) {
+  const running = toolStatusCache[kind] && toolStatusCache[kind].running;
+  showToolErr("");
+  const btn = $("tool-act");
+  if (running) {
+    btn.disabled = true;
+    await invoke("tool_stop", { kind }).catch(() => {});
+    await refreshToolStatus();
+    btn.disabled = false;
+    renderToolStatus(kind);
+    refreshToolBadges();
+    return;
+  }
+  const cfg = collectToolCfg(kind);
+  if (FILE_TOOLS.includes(kind) && !cfg.root) { showToolErr("请先选择服务目录"); return; }
+  if (kind === "netserial" && !cfg.serialPort) { showToolErr("请先选择串口"); return; }
+  if (kind === "modbus-rtu-slave" && !cfg.serialPort) { showToolErr("请先选择串口"); return; }
+  if (kind === "tcpudp" && cfg.mode === "tcp-client" && !cfg.remote) {
+    showToolErr("TCP 客户端模式需要填写目标地址（host:port）"); return;
+  }
+  localStorage.setItem(toolCfgKey(kind), JSON.stringify(cfg));
+  btn.disabled = true;
+  btn.textContent = "启动中…";
+  try {
+    await invoke("tool_start", { kind, params: toolStartParams(kind, cfg) });
+    await refreshToolStatus();
+  } catch (e) {
+    showToolErr(String(e));
+  } finally {
+    btn.disabled = false;
+    renderToolStatus(kind);
+    refreshToolBadges();
+  }
+}
+
+// 状态卡：🟢 运行中（地址列表 + 可选二维码）；未运行时清空
+async function renderToolStatus(kind) {
+  const meta = TOOL_META[kind];
+  const box = $("tool-status");
+  const btn = $("tool-act");
+  if (!box || !btn) return;
+  const st = toolStatusCache[kind];
+  if (!st || !st.running) {
+    btn.textContent = "启动服务";
+    btn.classList.remove("stop");
+    box.innerHTML = "";
+    return;
+  }
+  btn.textContent = "停止服务";
+  btn.classList.add("stop");
+  const time = new Date(st.started * 1000).toLocaleTimeString("zh-CN", { hour12: false });
+  // 网络调试类：简单状态卡（弹窗日志区已实时展示数据）
+  if (meta.debug) {
+    box.innerHTML = `<div class="tool-run">🟢 运行中（自 ${time} 起）<div class="addr">${esc(st.addr)}</div></div>`;
+    return;
+  }
+  const cfg = loadToolCfg(kind);
+  const port = parseInt(st.addr.split(":")[1]) || cfg.port;
+  let ips;
+  if (!st.addr.startsWith("0.0.0.0")) {
+    ips = [st.addr.split(":")[0]];
+  } else {
+    const ifs = await invoke("net_interfaces").catch(() => []);
+    ips = (ifs || []).filter((i) => !i.loopback).map((i) => i.ip);
+    if (ips.length === 0) ips = ["127.0.0.1"];
+  }
+  const urls = ips.map((ip) => `<div class="addr">${esc(meta.url(ip, port))}</div>`).join("");
+  let qrHtml = "";
+  if (kind === "http" && cfg.qr && ips.length) {
+    const svg = await invoke("tool_qr", { text: meta.url(ips[0], port) }).catch(() => null);
+    if (svg) qrHtml = `<div class="qr">${svg}</div>`;
+  }
+  box.innerHTML = `<div class="tool-run">🟢 运行中（自 ${time} 起）${urls}${qrHtml}</div>`;
+}
+
+function openToolDialog(kind) {
+  document.querySelectorAll(".menu-drop").forEach((d) => (d.hidden = true));
+  const meta = TOOL_META[kind];
+  if (!reopenTool("svc-" + kind, meta.title, () => { refreshToolStatus().then(() => renderToolStatus(kind)).catch(() => {}); })) return;
+  const cfg = loadToolCfg(kind);
+  const accountRows = kind === "tftp" ? "" : `
+      <label for="tool-user">认证账号</label>
+      <input type="text" id="tool-user" placeholder="留空则匿名 / 无认证" value="${esc(cfg.username || "")}" />
+      <label for="tool-pass">认证密码</label>
+      <input type="password" id="tool-pass" value="${esc(cfg.password || "")}" />`;
+  const passRows = kind === "ftp" ? `
+      <label for="tool-pstart">被动端口</label>
+      <span class="tool-range"><input type="number" id="tool-pstart" min="1024" max="65535" value="${cfg.passiveStart || 50000}" /> – <input type="number" id="tool-pend" min="1024" max="65535" value="${cfg.passiveEnd || 50100}" /></span>` : "";
+  const upRows = kind === "http" ? `
+      <label for="tool-up">允许上传</label>
+      <span><input type="checkbox" id="tool-up" ${cfg.allowUpload !== false ? " checked" : ""} /> 浏览器可上传文件到服务目录</span>
+      <label for="tool-qr">显示二维码</label>
+      <span><input type="checkbox" id="tool-qr" ${cfg.qr !== false ? " checked" : ""} /> 启动后展示手机扫码直达</span>` : "";
+  const html = `
+    <div id="tool-status"></div>
+    <div class="dlg-tool-grid">
+      <label for="tool-root">服务目录</label>
+      <span class="tool-root-cell"><input type="text" id="tool-root" placeholder="选择要共享的目录" value="${esc(cfg.root || "")}" /><button type="button" id="tool-pick">选择…</button></span>
+      <label for="tool-bind">监听地址</label>
+      <select id="tool-bind"></select>
+      <label for="tool-port">端口</label>
+      <input type="number" id="tool-port" min="1" max="65535" value="${cfg.port || meta.port}" />
+      ${accountRows}${passRows}${upRows}
+    </div>
+    <button type="button" id="tool-act" class="tool-act">启动服务</button>
+    <div class="tool-err" id="tool-err" hidden></div>`;
+  uiDialog({ title: meta.title, html, okText: "关闭", fluid: true });
+  fillToolBind($("tool-bind"), cfg.bind);
+  $("tool-pick").onclick = async () => {
+    const dir = await invoke("pick_folder", { title: "选择服务目录" }).catch(() => "");
+    if (dir) $("tool-root").value = dir;
+  };
+  $("tool-act").onclick = () => toolToggle(kind);
+  refreshToolStatus().then(() => renderToolStatus(kind)).catch(() => {});
+}
+
+$("tool-http").onclick = () => openToolDialog("http");
+$("tool-ftp").onclick = () => openToolDialog("ftp");
+$("tool-tftp").onclick = () => openToolDialog("tftp");
+
+// ---------------------------------------------------------------- 网络调试工具（数据日志 / 发送行 / 事件）
+
+const toolLogBuf = { tcpudp: [], netserial: [] };   // 各工具保留最近日志（弹窗重开可见）
+const TOOL_LOG_MAX = 500;
+let curToolKind = null;      // 当前打开的网络调试弹窗 kind（过滤 tool-data 事件）
+let toolHexView = false;     // HEX 显示模式（影响新数据）
+
+function bytesToToolText(bytes, hexMode) {
+  if (hexMode) {
+    return Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join(" ");
+  }
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join(" ");
+  }
+}
+
+function toolLogPush(kind, dir, bytes) {
+  if (!toolLogBuf[kind]) toolLogBuf[kind] = [];   // 懒创建：任意调试类工具均可复用日志区
+  const buf = toolLogBuf[kind];
+  buf.push({
+    t: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
+    dir, text: bytesToToolText(bytes, toolHexView),
+  });
+  if (buf.length > TOOL_LOG_MAX) buf.splice(0, buf.length - TOOL_LOG_MAX);
+  toolLogRender(kind);
+}
+
+function toolLogRender(kind) {
+  if (curToolKind !== kind || !toolLogBuf[kind]) return;
+  const el = $("tool-log");
+  if (!el) return;
+  el.innerHTML = toolLogBuf[kind].map((it) =>
+    `<div class="tl-row tl-${esc(it.dir)}"><span class="tl-t">${it.t}</span>` +
+    `<span class="tl-tag">${esc(it.dir.toUpperCase())}</span>` +
+    `${esc(it.text) || "&nbsp;"}</div>`
+  ).join("");
+  el.scrollTop = el.scrollHeight;
+}
+
+listen("tool-data", (e) => {
+  const { kind, dir, data } = e.payload || {};
+  if (!kind || !data) return;
+  try { toolLogPush(kind, dir, b64ToBytes(data)); } catch { /* 忽略坏包 */ }
+});
+
+// TCP/UDP 调试助手弹窗
+function openTcpUdpDialog() {
+  document.querySelectorAll(".menu-drop").forEach((d) => (d.hidden = true));
+  const kind = "tcpudp";
+  if (!reopenTool("tcpudp", "TCP/UDP 调试助手", () => { curToolKind = kind; refreshToolStatus().then(() => renderToolStatus(kind)).catch(() => {}); toolLogRender(kind); })) return;
+  curToolKind = kind;
+  const cfg = loadToolCfg(kind);
+  const html = `
+    <div id="tool-status"></div>
+    <div class="dlg-tool-grid">
+      <label for="tool-mode">模式</label>
+      <select id="tool-mode">
+        <option value="tcp-server">TCP 服务端（监听，多客户端广播）</option>
+        <option value="tcp-client">TCP 客户端（连接目标）</option>
+        <option value="udp">UDP</option>
+      </select>
+      <label for="tool-bind">监听地址</label>
+      <select id="tool-bind"></select>
+      <label for="tool-port">端口</label>
+      <input type="number" id="tool-port" min="1" max="65535" value="${cfg.port || 9000}" />
+      <label for="tool-remote">目标地址</label>
+      <input type="text" id="tool-remote" placeholder="host:port（客户端必填；UDP 可选）" value="${esc(cfg.remote || "")}" />
+    </div>
+    <div class="tool-log" id="tool-log"></div>
+    <div class="tool-send-row">
+      <input type="text" id="tool-input" placeholder="要发送的数据" />
+      <label class="tool-opt"><input type="checkbox" id="tool-nl" checked /> 换行</label>
+      <label class="tool-opt"><input type="checkbox" id="tool-hex" /> HEX</label>
+      <button type="button" id="tool-send">发送</button>
+      <button type="button" id="tool-clear">清空</button>
+    </div>
+    <button type="button" id="tool-act" class="tool-act">启动</button>
+    <div class="tool-err" id="tool-err" hidden></div>`;
+  uiDialog({ title: "TCP/UDP 调试助手", html, okText: "关闭", fluid: true }).then(() => { curToolKind = null; });
+  fillToolBind($("tool-bind"), cfg.bind);
+  $("tool-mode").value = cfg.mode || "tcp-server";
+  $("tool-hex").onchange = () => { toolHexView = $("tool-hex").checked; };
+  $("tool-send").onclick = async () => {
+    showToolErr("");
+    try {
+      await invoke("tool_send", {
+        kind, data: $("tool-input").value,
+        hex: $("tool-hex").checked, newline: $("tool-nl").checked,
+      });
+      $("tool-input").value = "";
+    } catch (e) {
+      showToolErr(String(e));
+    }
+  };
+  $("tool-clear").onclick = () => { toolLogBuf[kind] = []; toolLogRender(kind); };
+  $("tool-act").onclick = () => toolToggle(kind);
+  refreshToolStatus().then(() => renderToolStatus(kind)).catch(() => {});
+  toolLogRender(kind);
+}
+
+// 串口网络透传弹窗（复用日志/发送行；串口列表走 serial_list）
+async function fillToolCom(sel, cur) {
+  let list = [];
+  try { list = await invoke("serial_list") || []; } catch { /* 静默 */ }
+  if (!list.length) {
+    sel.innerHTML = '<option value="">（未检测到串口）</option>';
+    return;
+  }
+  sel.innerHTML = list.map((p) =>
+    `<option value="${esc(p.name)}">${esc(p.name)} · ${esc(p.desc)}</option>`
+  ).join("");
+  if (cur && list.some((p) => p.name === cur)) sel.value = cur;
+}
+
+function openNetSerialDialog() {
+  document.querySelectorAll(".menu-drop").forEach((d) => (d.hidden = true));
+  const kind = "netserial";
+  if (!reopenTool("netserial", "串口网络透传", () => { curToolKind = kind; refreshToolStatus().then(() => renderToolStatus(kind)).catch(() => {}); toolLogRender(kind); })) return;
+  curToolKind = kind;
+  const cfg = loadToolCfg(kind);
+  const html = `
+    <div id="tool-status"></div>
+    <div class="dlg-tool-grid">
+      <label for="tool-com">串口</label>
+      <select id="tool-com"></select>
+      <label for="tool-baud">波特率</label>
+      <input type="number" id="tool-baud" min="1200" max="12000000" value="${cfg.baud || 115200}" />
+      <label for="tool-bind">监听地址</label>
+      <select id="tool-bind"></select>
+      <label for="tool-port">TCP 端口</label>
+      <input type="number" id="tool-port" min="1" max="65535" value="${cfg.port || 9001}" />
+    </div>
+    <p class="tool-hint">启动后局域网机器 <b>nc 地址:端口</b> 即可双向收发串口数据（远程调试下位机）</p>
+    <div class="tool-log" id="tool-log"></div>
+    <div class="tool-send-row">
+      <input type="text" id="tool-input" placeholder="发送到串口的数据" />
+      <label class="tool-opt"><input type="checkbox" id="tool-nl" checked /> 换行</label>
+      <label class="tool-opt"><input type="checkbox" id="tool-hex" /> HEX</label>
+      <button type="button" id="tool-send">发送</button>
+      <button type="button" id="tool-clear">清空</button>
+    </div>
+    <button type="button" id="tool-act" class="tool-act">启动透传</button>
+    <div class="tool-err" id="tool-err" hidden></div>`;
+  uiDialog({ title: "串口网络透传", html, okText: "关闭", fluid: true }).then(() => { curToolKind = null; });
+  fillToolBind($("tool-bind"), cfg.bind);
+  fillToolCom($("tool-com"), cfg.serialPort);
+  $("tool-hex").onchange = () => { toolHexView = $("tool-hex").checked; };
+  $("tool-send").onclick = async () => {
+    showToolErr("");
+    try {
+      await invoke("tool_send", {
+        kind, data: $("tool-input").value,
+        hex: $("tool-hex").checked, newline: $("tool-nl").checked,
+      });
+      $("tool-input").value = "";
+    } catch (e) {
+      showToolErr(String(e));
+    }
+  };
+  $("tool-clear").onclick = () => { toolLogBuf[kind] = []; toolLogRender(kind); };
+  $("tool-act").onclick = () => toolToggle(kind);
+  refreshToolStatus().then(() => renderToolStatus(kind)).catch(() => {});
+  toolLogRender(kind);
+}
+
+$("tool-tcpudp").onclick = () => openTcpUdpDialog();
+$("tool-netserial").onclick = () => openNetSerialDialog();
+
 document.addEventListener("click", () => {
   document.querySelectorAll(".menu-drop").forEach((d) => (d.hidden = true));
 });
@@ -2199,6 +3329,7 @@ $("menu-theme").onclick = () => {
   const dark = document.body.classList.toggle("dark");
   localStorage.setItem("theme", dark ? "dark" : "light");
   syncThemeMenu();
+  applyTermAppearance(loadTermAppearance());   // 重算默认色：既有终端主题 + 容器边距一并刷新
 };
 if (localStorage.getItem("theme") === "dark") document.body.classList.add("dark");
 syncThemeMenu();
@@ -2218,9 +3349,9 @@ $("mi-save-cfg").onclick = async () => {
     });
     if (!path) return;
     await invoke("save_text_file", { path, content: JSON.stringify(data, null, 2) });
-    uiDialog({ title: "保存配置", message: `配置已保存到：\n${path}`, okText: "确定" });
+    stNotify(`配置已保存：${path}`);
   } catch (e) {
-    uiDialog({ title: "保存配置失败", message: String(e), okText: "确定" });
+    stNotify(`保存配置失败：${e}`, true);
   }
 };
 
@@ -2233,11 +3364,11 @@ $("mi-import-cfg").onclick = async () => {
     try {
       data = JSON.parse(raw);
     } catch {
-      uiDialog({ title: "导入失败", message: "文件不是有效的配置 JSON", okText: "确定" });
+      stNotify("导入失败：文件不是有效的配置 JSON", true);
       return;
     }
     if (!data || typeof data !== "object" || Array.isArray(data)) {
-      uiDialog({ title: "导入失败", message: "配置格式不正确（应为对象）", okText: "确定" });
+      stNotify("导入失败：配置格式不正确（应为对象）", true);
       return;
     }
     let n = 0;
@@ -2246,14 +3377,10 @@ $("mi-import-cfg").onclick = async () => {
       localStorage.setItem(k, v);
       n++;
     }
-    await uiDialog({
-      title: "导入配置",
-      message: `已导入 ${n} 项配置，点击确定后重启界面生效。`,
-      okText: "确定",
-    });
+    sessionStorage.setItem("smartxterm_notify", `已导入 ${n} 项配置并生效`);
     location.reload();
   } catch (e) {
-    uiDialog({ title: "导入配置失败", message: String(e), okText: "确定" });
+    stNotify(`导入配置失败：${e}`, true);
   }
 };
 
@@ -2267,7 +3394,17 @@ const TERM_FONT_LIST = [
   ["Courier New", "'Courier New', monospace"],
   ["Lucida Console", "'Lucida Console', monospace"],
   ["JetBrains Mono", "'JetBrains Mono', Consolas, monospace"],
+  ["Ubuntu Mono", "'Ubuntu Mono', Consolas, monospace"],
+  ["DejaVu Sans Mono", "'DejaVu Sans Mono', Consolas, monospace"],
   ["系统等宽", "monospace"],
+];
+// 终端外观预设：一键填充各系统默认终端配色（未安装对应字体时浏览器自动回退等宽）
+const TERM_PRESETS = [
+  ["Ubuntu", "#300a24", "#eeeeee", "Ubuntu Mono"],
+  ["Debian", "#1e1e1e", "#d0cfcc", "DejaVu Sans Mono"],
+  ["CentOS", "#000000", "#d0d0d0", "DejaVu Sans Mono"],
+  ["Windows 命令行", "#0c0c0c", "#cccccc", "Cascadia Mono"],
+  ["经典 CRT 绿", "#000000", "#33ff33", ""],
 ];
 function loadTermAppearance() {
   try {
@@ -2288,6 +3425,7 @@ function applyTermAppearance(a) {
     termFontOverride = null;
     termThemeOverride = null;
   }
+  syncTermCanvasBg();
   for (const s of sessions.values()) {
     if (!s.term) continue;
     s.term.options.theme = xtermTheme();
@@ -2317,6 +3455,11 @@ $("mi-term-appearance").onclick = async () => {
   const html = `
     <div class="dlg-appear">
       <label class="dlg-check"><input type="checkbox" id="dlg-term-on"${saved.on ? " checked" : ""} /> 启用自定义外观（不勾选则跟随亮/暗主题）</label>
+      <label class="dlg-check"><input type="checkbox" id="dlg-kw"${kwPrefOn ? " checked" : ""} /> 关键词高亮（error / info / debug / IP 地址自动着色）</label>
+      <div class="dlg-presets">
+        <span class="dlg-presets-label">快速预设</span>
+        ${TERM_PRESETS.map((p, i) => `<button type="button" class="dlg-preset" id="dlg-preset-${i}" data-i="${i}">${p[0]}</button>`).join("")}
+      </div>
       <div class="dlg-appear-grid">
         <label for="dlg-term-bg">背景色</label>
         <input type="color" id="dlg-term-bg" value="${saved.bg}" />
@@ -2342,7 +3485,19 @@ $("mi-term-appearance").onclick = async () => {
     };
   };
   const preview = () => applyTermAppearance(collect());
-  const p = uiDialog({ title: "终端外观", html, okText: "保存" });
+  const p = uiDialog({ title: "终端外观", html, okText: "保存", width: 600 });
+  // 快速预设：一键填充发行版默认配色（启用自定义外观 + 背景字色 + 字体），实时预览
+  for (let i = 0; i < TERM_PRESETS.length; i++) {
+    const b = $("dlg-preset-" + i);
+    if (b) b.onclick = () => {
+      const pr = TERM_PRESETS[i];
+      $("dlg-term-on").checked = true;
+      $("dlg-term-bg").value = pr[1];
+      $("dlg-term-fg").value = pr[2];
+      if (pr[3]) $("dlg-term-font").value = pr[3];
+      preview();
+    };
+  }
   // 弹窗打开期间实时预览；取消则恢复已保存值
   for (const id of ["dlg-term-on", "dlg-term-bg", "dlg-term-fg", "dlg-term-font", "dlg-term-size"]) {
     const el = $(id);
@@ -2353,9 +3508,23 @@ $("mi-term-appearance").onclick = async () => {
   if (ok) {
     localStorage.setItem(TERM_APPEARANCE_KEY, JSON.stringify(collect()));
     localStorage.setItem("term_type", $("dlg-term-type").value);
+    setKwHighlight($("dlg-kw").checked);   // 关键词高亮随弹窗保存
   }
   applyTermAppearance(loadTermAppearance());
 };
+
+// 工具/服务弹窗状态保留：首次返回 true（调用方继续构建）；重开仅显示已有内容（不重建 DOM，
+// 已填内容与运行状态保留），可选执行 onReopen 回调（如刷新服务状态），返回 false
+const toolBuilt = {};
+function reopenTool(key, title, onReopen) {
+  if (toolBuilt[key]) {
+    uiDialog({ title: title || "工具", okText: "关闭", fluid: true, sticky: key });
+    if (onReopen) { try { onReopen(); } catch (e) { /* 忽略 */ } }
+    return false;
+  }
+  toolBuilt[key] = true;
+  return true;
+}
 
 // ---------------------------------------------------------------- 通用弹窗（Promise 化，替代原生 prompt/confirm/alert）
 
@@ -2364,9 +3533,23 @@ $("mi-term-appearance").onclick = async () => {
 function uiDialog(opts) {
   return new Promise((resolve) => {
     const mask = $("modal-mask");
-    $("modal-box").style.width = opts.width ? opts.width + "px" : "";
-    $("modal-title").textContent = opts.title || "提示";
+    // fluid 工具弹窗：默认 720px 合理宽度（opts.width 可覆盖），不超窗口可用宽度，可拖拽；每次打开重置上次的拖拽尺寸
+    const mbox = $("modal-box");
+    const fluid = !!opts.fluid;
+    mbox.classList.toggle("modal-fluid", fluid);
+    mbox.style.height = "";
+    if (fluid) {
+      mbox.style.width = Math.max(400, Math.min(opts.width || 720, window.innerWidth - 40)) + "px";
+    } else {
+      mbox.style.width = opts.width ? opts.width + "px" : "";
+    }
     const body = $("modal-body");
+    let input = null, input2 = null, checkbox = null, sel = null, numBox = null; // 声明在重建块外，供按钮闭包访问
+    const stickyKey = opts.sticky || null;
+    const rebuilt = !stickyKey || body.dataset.sticky !== stickyKey;
+    if (stickyKey) body.dataset.sticky = stickyKey;
+    if (rebuilt) {
+    $("modal-title-text").textContent = opts.title || "提示";
     body.innerHTML = "";
     if (opts.message) {
       const p = document.createElement("div");
@@ -2374,11 +3557,7 @@ function uiDialog(opts) {
       p.textContent = opts.message;
       body.appendChild(p);
     }
-    if (opts.html) body.innerHTML += opts.html;
-    let input = null;
-    let input2 = null;
-    let checkbox = null;
-    let sel = null;
+    if (opts.html) { body.innerHTML += opts.html; if (typeof bindIconOpts === "function") bindIconOpts(); }
     if (opts.input) {
       input = document.createElement("input");
       input.id = "dlg-input";
@@ -2407,7 +3586,6 @@ function uiDialog(opts) {
       body.appendChild(lab);
     }
     // 可选数字输入框（如“执行间隔 ms”）：随结果一起返回 res.num（无效输入回退默认值）
-    let numBox = null;
     if (opts.number) {
       if (opts.number.label) {
         const lab = document.createElement("div");
@@ -2441,6 +3619,7 @@ function uiDialog(opts) {
       if (opts.select.value) sel.value = opts.select.value;
       body.appendChild(sel);
     }
+    }
     const ok = $("dlg-ok"), cancel = $("dlg-cancel");
     ok.textContent = opts.okText || "确定";
     ok.classList.toggle("danger", !!opts.danger);
@@ -2456,7 +3635,18 @@ function uiDialog(opts) {
       resolve(val);
     };
     ok.onclick = () => {
-      if (!opts.input) { finish(true); return; }
+      // 无文本输入框但有 select/checkbox 等控件时，仍需返回用户的选择（如导入方式）
+      if (!opts.input) {
+        if (opts.select || opts.checkbox) {
+          const r = {};
+          if (opts.checkbox) r.checked = checkbox.checked;
+          if (opts.select) r.group = sel.value;
+          finish(r);
+        } else {
+          finish(true);
+        }
+        return;
+      }
       // 有附加控件时返回对象，否则保持返回纯字符串（兼容 uiPrompt 等旧调用）
       if (opts.input2 || opts.checkbox || opts.select || opts.number) {
         const res = { text: input.value.trim() };
@@ -2473,7 +3663,9 @@ function uiDialog(opts) {
       }
     };
     cancel.onclick = () => finish(opts.input ? null : false);
-    mask.onclick = (ev) => { if (ev.target === mask) finish(opts.input ? null : false); };
+    $("modal-close").onclick = () => finish(opts.input ? null : false);
+    // 点击遮罩不关闭弹窗（关闭只走"确定/取消/右上角✕"）
+    mask.onclick = null;
     // 任意输入框回车提交 / Esc 取消
     for (const box of [input, input2, numBox].filter(Boolean)) {
       box.onkeydown = (ev) => {
@@ -2484,9 +3676,59 @@ function uiDialog(opts) {
     if (input) setTimeout(() => input.focus(), 30);
   });
 }
+// 图标网格 HTML：点选后写入全局 pickedIcon 并高亮（供 uiPickIcon / uiPickCmdDialog 复用）
+let pickedIcon = "";
+function iconGridHtml(selected) {
+  pickedIcon = selected || "";
+  return `<div class="dlg-label">图标（点选；"自动"按命令内容推断）</div><div class="icon-grid">` +
+    `<span class="icon-opt${!selected ? " on" : ""}" data-icon="" title="自动推断">🔤</span>` +
+    CMD_ICONS.map((ic) =>
+      `<span class="icon-opt${ic === selected ? " on" : ""}" data-icon="${esc(ic)}">${esc(ic)}</span>`
+    ).join("") + `</div>`;
+}
+// uiDialog 显示后给图标选项绑定点击事件（事件委托到 modal-body）
+function bindIconOpts() {
+  const box = $("modal-body");
+  box.querySelectorAll(".icon-opt").forEach((el) => {
+    el.onclick = () => {
+      pickedIcon = el.dataset.icon;
+      box.querySelectorAll(".icon-opt").forEach((x) => x.classList.toggle("on", x === el));
+    };
+  });
+}
+
+// 单独选择图标：返回图标字符串，取消返回 null
+async function uiPickIcon(current) {
+  const ok = await uiDialog({ title: "更换图标", okText: "确定", cancel: true,
+    message: "点选一个图标：", html: iconGridHtml(current) });
+  if (ok === false) return null;   // 取消/关闭，不改图标
+  return pickedIcon || "";         // "" 表示恢复自动推断
+}
+
+// 带图标选择的添加/编辑命令弹窗：复用 uiDialog 的控件，追加图标网格
+async function uiPickCmdDialog(opts) {
+  const r = await uiDialog({
+    title: opts.title || "快捷命令",
+    input: true, cancel: true,
+    message: opts.message || "输入命令内容：",
+    placeholder: opts.placeholder || "如: tail -f /var/log/syslog",
+    value: opts.value || "",
+    input2: { placeholder: opts.input2ph || "备注（可选）", value: opts.input2value || "" },
+    number: { label: "执行后间隔(ms)：批量执行时等待该时间再执行下一条", value: opts.numValue != null ? opts.numValue : 1000, placeholder: "1000" },
+    select: { label: "添加到分组：", options: opts.groups.map((g) => ({ value: g.id, label: g.name })), value: opts.groupValue || "default" },
+    checkbox: { label: " 自动执行（发送后自动回车）", checked: opts.checked !== false },
+    html: iconGridHtml(opts.icon || ""),
+    width: 560,
+  });
+  if (r === null) return null;
+  r.icon = pickedIcon || "";
+  return r;
+}
+
 const uiPrompt = (title, value, message) => uiDialog({ title, input: true, cancel: true, value, message });
 const uiConfirm = (title, message, okText) => uiDialog({ title, message, cancel: true, danger: true, okText: okText || "确定" });
-const uiAlert = (title, message) => uiDialog({ title, message, okText: "知道了" });
+// 纯告知类提示不再弹窗，直接写状态栏（减少用户点击，提示不丢失）
+const uiAlert = (title, message) => stNotify((title && title !== "提示" ? title + "：" : "") + message, false);
 
 $("mi-about").onclick = async () => {
   const v = await invoke("app_version");
@@ -2510,21 +3752,23 @@ $("mi-guide").onclick = () => {
     html:
       `<div style="text-align:left; font-size:12.5px; line-height:1.7; max-height:62vh; overflow-y:auto;">` +
       sec("① 建立连接（首页）",
-        "连接方式可选 <b>SSH</b> 或 <b>串口</b>：SSH 填主机、端口（默认 22）、用户名，选密码或私钥认证后点「连接」；串口选 COM 口、波特率与数据位/校验/停止位（默认 8N1），无需密钥。也可在左侧「会话」列表<b>双击</b>历史连接直接登录，<b>单击</b>填表。") +
+        "连接方式可选 <b>SSH</b> 或 <b>串口</b>：SSH 填主机、端口（默认 22）、用户名，选密码或私钥认证后点「连接」；串口选 COM 口、波特率与数据位/校验/停止位（默认 8N1），无需密钥。也可在左侧「会话」列表<b>双击</b>历史连接直接登录，<b>单击</b>填表；支持一键开本地命令行会话。") +
       sec("② 会话标签",
-        "每个连接一个标签，<b>拖动标签可排序</b>（首页固定最左）；点标签上的 × 关闭会话。") +
+        "每个连接一个标签，<b>拖动标签可排序</b>（首页固定最左）；点标签上的 × 关闭会话。历史连接密码存系统凭据管理器，不写 localStorage。") +
       sec("③ 终端操作",
-        "选中文字后 <b>Ctrl+C</b> 复制（无选中时 Ctrl+C 发送中断）；<b>Ctrl+V / 右键</b> 粘贴；右键有选中内容时为复制。终端直接键入，字符实时发往服务器。") +
+        "选中文字后 <b>Ctrl+C</b> 或<b>右键</b>复制（成功后自动取消选中高亮），<b>右键无选中时粘贴</b>（无选中时 Ctrl+C 发送中断）；<b>Ctrl+V</b> 也可粘贴。终端直接键入，字符实时发往服务器；「选项 → 终端外观」可开关关键词高亮。") +
       sec("④ SFTP 文件管理",
-        "左侧「SFTP」页浏览远程目录：<b>双击目录进入</b>、双击文件下载、路径栏回车跳转，文件名右侧显示大小；显示当前目录的最后获取时间。把本地文件<b>拖入终端窗口</b>即上传到当前目录。勾选「自动切换」后，终端里 cd（含 Tab 补齐、历史命令）会带动 SFTP 同步切换目录。") +
+        "左侧「SFTP」页浏览远程目录：<b>双击目录进入</b>、双击文件下载、路径栏回车跳转。把本地文件或文件夹<b>拖入终端窗口</b>即上传到当前目录（用屏幕外桥接窗口接收系统拖放，标签拖动不受影响）；暂不支持从 SFTP 反向拖出。<b>传目录</b>可递归上下传，传输中可点状态栏「取消」。进度与结果会以括号形式<b>跟在状态栏目录后面</b>，失败时标红。勾选「自动切换」后终端里 cd 会带动 SFTP 同步切目录。") +
       sec("⑤ 快捷命令",
-        "左侧「快捷命令」页可分组管理常用命令，<b>点击即发送</b>到当前终端执行；可设置自动执行与循环间隔。") +
+        "左侧「快捷命令」页可分组管理常用命令，<b>点击即发送</b>到当前终端执行；可设置自动执行与循环间隔。终端下方命令条悬停可在指针上方看完整命令，按住鼠标左右拖动滚动，位置在本次运行期间保持。支持整组或全部命令导入/导出 JSON，右键可更换图标。") +
       sec("⑥ 多窗格（同步输入）",
         "「视图」菜单切换单/双/四窗格：子窗格右上角 ✕ 关闭该会话，其余会话自动前移压实，腾出的窗格显示首页。开启「同步输入」后，焦点终端敲入的命令同时广播到其他窗格的会话执行。") +
-      sec("⑦ 侧边栏",
-        "左上角 <b>« / »</b> 按钮折叠/展开侧边栏（面板隐藏后图标条保留）；图标条与面板之间的分隔条可拖动调宽。") +
-      sec("⑧ 状态条与设备监视",
-        "底部状态条显示连接状态与 SFTP 当前目录；SSH 会话自动打开 CPU/内存/磁盘状态监视（可在 SFTP 页关闭）。") +
+      sec("⑦ 侧边栏与弹窗",
+        "左上角 <b>« / »</b> 折叠/展开侧边栏，分隔条可拖宽。工具弹窗默认 720px、可拖拽改大小，关闭按钮在右下角；点遮罩不会关闭，已填内容与已启动的服务在关闭弹窗后仍保留（程序退出才清理）。") +
+      sec("⑧ 工具菜单",
+        "<b>网络/文件服务</b>：HTTP / FTP / TFTP 文件服务、TCP/UDP 调试助手、串口网络透传，可一键启停并显示运行状态。<b>协议调试</b>：Modbus RTU / TCP 主站请求与从站/服务器模拟（支持 01/02/03/04/05/06/0F/10 功能码、寄存器在线读写）、CRC 校验计算。<b>数据工具</b>：JSON/INI/XML/TOML 格式化、HEX 编辑器（支持整行编辑）、<b>浮点数 ↔ 十六进制</b>（float32/float64 双向转换，符号/指数/尾数分色）。<b>其他</b>：二维码/条码、IP 查询（留空查本机）、域名解析。") +
+      sec("⑨ 状态条与安全",
+        "底部状态条显示连接状态、SFTP 当前目录与传输结果，复制/粘贴及导入导出等轻量提示也在右侧显示、无需点确认；SSH 会话可看 CPU/内存/磁盘悬浮趋势图；状态项过多可按住鼠标左右拖动，位置在本次运行期间保持。首次连接会弹出<b>主机指纹确认</b>（SHA256），信任保存后每次连接自动校验，防止中间人攻击；指纹变更时明确告警。") +
       `</div>`,
   });
 };
@@ -2575,6 +3819,11 @@ renderHistory();
 renderCmds();
 renderCmdBar();
 activateTab("home");
+// 重启后显示上一轮暂存的通知（如配置导入结果），避免弹窗打断用户
+try {
+  const pending = sessionStorage.getItem("smartxterm_notify");
+  if (pending) { sessionStorage.removeItem("smartxterm_notify"); stNotify(pending); }
+} catch (e) { /* 忽略 */ }
 
 function restoreConnForm() {
   try {
@@ -2591,3 +3840,35 @@ document.querySelectorAll(".conn-form input, .conn-form select").forEach((el) =>
     localStorage.setItem("ssh_conn_params", JSON.stringify(readConnParams()));
   });
 });
+
+// ---------------------------------------------------------------- 新工具菜单绑定（toolpanel.js）
+const TP_BIND = {
+  "tool-b64": "openBase64Tool",
+  "tool-aes": "openAesTool",
+  "tool-rsa": "openRsaTool",
+  "tool-md5": "openHashTool",
+  "tool-sha256": "openHashTool",
+  "tool-sha512": "openHashTool",
+  "tool-json": "openFmtTool",
+  "tool-ini": "openFmtTool",
+  "tool-xml": "openFmtTool",
+  "tool-toml": "openFmtTool",
+  "tool-hexedit": "openHexTool",
+  "tool-barcode": "openQrTool",
+  "tool-ipquery": "openIpTool",
+  "tool-dns": "openDnsTool",
+  "tool-modbus-rtu": "openModbusRtuTool",
+  "tool-modbus-tcp": "openModbusTcpTool",
+  "tool-crc": "openCrcTool",
+  "tool-floathex": "openFloatHexTool",
+};
+for (const [id, fn] of Object.entries(TP_BIND)) {
+  const el = $(id);
+  if (!el) continue;
+  el.onclick = () => {
+    if (typeof window[fn] !== "function") return;
+    if (id === "tool-md5" || id === "tool-sha256" || id === "tool-sha512") window[fn](id.slice(5));
+    else if (["tool-json", "tool-ini", "tool-xml", "tool-toml"].includes(id)) window[fn](id.slice(5));
+    else window[fn]();
+  };
+}

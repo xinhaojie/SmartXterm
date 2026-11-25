@@ -2,6 +2,6 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "应用默认权限",
-  "windows": ["main"],
+  "windows": ["main", "drop-bridge"],
   "permissions": ["core:default", "core:window:allow-set-size", "core:window:allow-center"]
 }

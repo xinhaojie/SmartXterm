@@ -23,6 +23,63 @@
         <div class="menu-entry" id="mi-pane-4">四窗格（四宫格）</div>
       </div>
     </span>
+    <span id="menu-tools" class="menu-item">工具
+      <div class="menu-drop" hidden>
+        <div class="menu-group" id="mg-fs">
+          <span class="mg-label"><i id="mg-fs-dot" class="mg-dot" hidden></i>文件服务<span class="mg-arrow">▸</span></span>
+          <div class="menu-sub">
+            <div class="menu-entry" id="tool-http"><i id="tool-dot-http" class="mg-dot" hidden></i>HTTP 文件服务器</div>
+            <div class="menu-entry" id="tool-ftp"><i id="tool-dot-ftp" class="mg-dot" hidden></i>FTP 服务器</div>
+            <div class="menu-entry" id="tool-tftp"><i id="tool-dot-tftp" class="mg-dot" hidden></i>TFTP 服务器</div>
+          </div>
+        </div>
+        <div class="menu-group" id="mg-net">
+          <span class="mg-label"><i id="mg-net-dot" class="mg-dot" hidden></i>网络调试<span class="mg-arrow">▸</span></span>
+          <div class="menu-sub">
+            <div class="menu-entry" id="tool-tcpudp"><i id="tool-dot-tcpudp" class="mg-dot" hidden></i>TCP/UDP 调试助手</div>
+            <div class="menu-entry" id="tool-netserial"><i id="tool-dot-netserial" class="mg-dot" hidden></i>串口网络透传</div>
+          </div>
+        </div>
+        <div class="menu-group" id="mg-proto">
+          <span class="mg-label"><i id="mg-proto-dot" class="mg-dot" hidden></i>协议调试<span class="mg-arrow">▸</span></span>
+          <div class="menu-sub">
+            <div class="menu-entry" id="tool-modbus-rtu"><i id="tool-dot-modbus-rtu" class="mg-dot" hidden></i>Modbus RTU 调试</div>
+            <div class="menu-entry" id="tool-modbus-tcp"><i id="tool-dot-modbus-tcp" class="mg-dot" hidden></i>Modbus TCP 调试</div>
+            <div class="menu-entry" id="tool-crc">CRC / 校验计算</div>
+          </div>
+        </div>
+        <div class="menu-group" id="mg-crypto">
+          <span class="mg-label">加密工具<span class="mg-arrow">▸</span></span>
+          <div class="menu-sub">
+            <div class="menu-entry" id="tool-b64">Base64 加解密</div>
+            <div class="menu-entry" id="tool-aes">AES 加解密</div>
+            <div class="menu-entry" id="tool-rsa">RSA 加解密 / 签名验签</div>
+            <div class="menu-entry" id="tool-md5">MD5 摘要</div>
+            <div class="menu-entry" id="tool-sha256">SHA256 摘要</div>
+            <div class="menu-entry" id="tool-sha512">SHA512 摘要</div>
+          </div>
+        </div>
+        <div class="menu-group" id="mg-data">
+          <span class="mg-label">数据<span class="mg-arrow">▸</span></span>
+          <div class="menu-sub">
+            <div class="menu-entry" id="tool-json">JSON 校验 / 格式化</div>
+            <div class="menu-entry" id="tool-ini">INI 校验 / 格式化</div>
+            <div class="menu-entry" id="tool-xml">XML 校验 / 格式化</div>
+            <div class="menu-entry" id="tool-toml">TOML 校验 / 格式化</div>
+            <div class="menu-entry" id="tool-floathex">浮点数 ↔ 十六进制</div>
+            <div class="menu-entry" id="tool-hexedit">HEX 十六进制编辑</div>
+          </div>
+        </div>
+        <div class="menu-group" id="mg-other">
+          <span class="mg-label">其他工具<span class="mg-arrow">▸</span></span>
+          <div class="menu-sub">
+            <div class="menu-entry" id="tool-barcode">二维码 / 条码生成</div>
+            <div class="menu-entry" id="tool-ipquery">IP 地址查询</div>
+            <div class="menu-entry" id="tool-dns">域名解析</div>
+          </div>
+        </div>
+      </div>
+    </span>
     <span id="menu-help" class="menu-item">帮助
       <div class="menu-drop" hidden>
         <div class="menu-entry" id="mi-guide">功能说明</div>
@@ -69,6 +126,7 @@
           <button id="btn-delete" class="btn small">删除</button>
           <button id="btn-download" class="btn small">下载</button>
           <button id="btn-upload" class="btn small">上传</button>
+          <button id="btn-upload-dir" class="btn small" title="选择本地文件夹，递归上传整个目录">传目录</button>
         </div>
         <div class="sftp-switch-row">
           <label class="follow-wrap" title="终端执行 cd 时，SFTP 自动切换到对应目录">
@@ -86,6 +144,10 @@
         <div class="side-bottom">
           <button id="btn-cmd-add" class="btn small">＋ 添加命令</button>
           <button id="btn-grp-cmd-add" class="btn small">＋ 新建分组</button>
+        </div>
+        <div class="side-bottom">
+          <button id="btn-cmd-export-all" class="btn small">📤 导出全部</button>
+          <button id="btn-cmd-import-all" class="btn small">📥 导入全部</button>
         </div>
       </div>
       </div><!-- /side-panel -->
@@ -207,7 +269,7 @@
             <div id="pane-grid" data-mode="1"></div>
             <!-- 真实终端面板：仅存在于焦点窗格（renderPanes 移动此元素） -->
             <div id="term-panel" class="panel" hidden>
-              <div class="panel-head">终端
+              <div class="panel-head"><span id="term-title" title="当前会话">终端</span>
                 <span class="head-btns" id="term-head-btns">
                   <button id="btn-broadcast" class="btn small" hidden>同步输入</button>
                   <button id="btn-clear" class="btn small">清屏</button>
@@ -234,14 +296,17 @@
     <span id="st-conn">未连接</span>
     <span class="sep">|</span>
     <span id="st-sftp">SFTP 就绪</span>
-    <span id="st-progress"></span>
+    <div id="st-msg-area">
+      <span id="st-progress"></span>
+      <button id="btn-xfer-cancel" class="btn small" hidden title="取消当前文件/目录传输">取消</button>
+    </div>
     <span id="st-right" title="SmartXterm"></span>
   </div>
 
   <!-- ============ 弹窗 ============ -->
   <div id="modal-mask" hidden>
     <div id="modal-box">
-      <div id="modal-title">提示</div>
+      <div id="modal-title"><span id="modal-title-text">提示</span><button id="modal-close" type="button" title="关闭">✕</button></div>
       <div id="modal-body"></div>
       <div id="modal-btns">
         <button id="dlg-cancel" class="btn">取消</button>
@@ -253,5 +318,6 @@
   <script src="lib/xterm.js"></script>
   <script src="lib/xterm-addon-fit.js"></script>
   <script src="main.js"></script>
+  <script src="toolpanel.js"></script>
 </body>
 </html>
