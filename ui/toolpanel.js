@@ -64,7 +64,7 @@ window.openBase64Tool = function () {
         <button type="button" class="tp-save btn" data-target="b64-dec-out" data-name="decoded.txt">保存结果…</button></div>
     </div>
     <div class="tp-err" hidden></div>`;
-  uiDialog({ title: "Base64 加解密", html, okText: "关闭", fluid: true });
+  uiDialog({ title: "Base64 加解密", html, okText: "关闭", fluid: true, sticky: "base64" });
   tpBindPicks($("modal-body")); tpBindSaves($("modal-body"));
   bindTpTabs($("modal-body"));
 
@@ -121,7 +121,7 @@ window.openHashTool = function (algo) {
         <button type="button" class="tp-copy btn" data-target="hash-sha512">复制 SHA512</button></div>
     </div>
     <div class="tp-err" hidden></div>`;
-  uiDialog({ title: `${upper} 摘要`, html, okText: "关闭", fluid: true });
+  uiDialog({ title: `${upper} 摘要`, html, okText: "关闭", fluid: true, sticky: "hash-" + algo });
   tpBindPicks($("modal-body"));
   $("modal-body").querySelectorAll('input[name="hash-src"]').forEach((r) => {
     r.onchange = () => {
@@ -196,7 +196,7 @@ window.openAesTool = function () {
       <div class="tp-row"><label>明文结果</label><textarea id="aes-dec-result" class="tp-area" readonly></textarea></div>
     </div>
     <div class="tp-err" hidden></div>`;
-  uiDialog({ title: "AES 加解密", html, okText: "关闭", fluid: true });
+  uiDialog({ title: "AES 加解密", html, okText: "关闭", fluid: true, sticky: "aes" });
   const body = $("modal-body");
   tpBindPicks(body); tpBindSaves(body); bindTpTabs(body);
   const km = $("aes-keymode");
@@ -323,7 +323,7 @@ window.openRsaTool = function () {
       <div id="rsa-sig-status" class="tp-status" hidden></div>
     </div>
     <div class="tp-err" hidden></div>`;
-  uiDialog({ title: "RSA 加解密 / 签名验签", html, okText: "关闭", fluid: true });
+  uiDialog({ title: "RSA 加解密 / 签名验签", html, okText: "关闭", fluid: true, sticky: "rsa" });
   const body = $("modal-body");
   tpBindPicks(body); tpBindSaves(body); bindTpTabs(body);
   // 文本导入/保存 PEM
@@ -449,7 +449,7 @@ window.openFmtTool = function (kind) {
     <div id="fmt-status" class="tp-status" hidden></div>
     <div class="tp-row"><label>结果</label><textarea id="fmt-output" class="tp-area tp-code" readonly></textarea></div>
     <div class="tp-err" hidden></div>`;
-  uiDialog({ title: name + " 校验 / 格式化", html, okText: "关闭", fluid: true });
+  uiDialog({ title: name + " 校验 / 格式化", html, okText: "关闭", fluid: true, sticky: "fmt-" + kind });
   const body = $("modal-body");
   tpBindPicks(body); tpBindSaves(body);
   $("fmt-run").onclick = async () => {
@@ -491,7 +491,7 @@ window.openHexTool = function () {
     </div>
     <div class="tp-hint">提示：单击某个字节可修改（输入两位十六进制）；点击行首偏移选中整行后可“编辑一行…”整行修改；修改标红，点“保存修改”写回文件。</div>
     <div class="tp-err" hidden></div>`;
-  uiDialog({ title: "HEX 十六进制编辑器", html, okText: "关闭", fluid: true });
+  uiDialog({ title: "HEX 十六进制编辑器", html, okText: "关闭", fluid: true, sticky: "hex" });
   const body = $("modal-body");
   const err = () => body.querySelector(".tp-err");
   $("hex-pick").onclick = async () => {
@@ -652,7 +652,7 @@ window.openQrTool = function () {
       <button type="button" id="qr-png" class="btn">保存 PNG（仅二维码）…</button></div>
     <div id="qr-preview" class="tp-qr-preview"></div>
     <div class="tp-err" hidden></div>`;
-  uiDialog({ title: "二维码 / 条形码生成", html, okText: "关闭", fluid: true });
+  uiDialog({ title: "二维码 / 条形码生成", html, okText: "关闭", fluid: true, sticky: "qr" });
   const body = $("modal-body"), err = () => body.querySelector(".tp-err");
   const isQr = () => $("qr-kind").value === "qr";
   $("qr-kind").onchange = () => {
@@ -700,7 +700,7 @@ window.openIpTool = function () {
     <div id="ip-result" class="tp-status" hidden></div>
     <div class="tp-row"><label>原始响应</label><textarea id="ip-raw" class="tp-area tp-mono" readonly></textarea></div>
     <div class="tp-err" hidden></div>`;
-  uiDialog({ title: "IP 地址查询", html, okText: "关闭", fluid: true });
+  uiDialog({ title: "IP 地址查询", html, okText: "关闭", fluid: true, sticky: "ip" });
   const body = $("modal-body"), err = () => body.querySelector(".tp-err");
   $("ip-run").onclick = async () => {
     const st = $("ip-result"); st.hidden = true;
@@ -727,7 +727,7 @@ window.openDnsTool = function () {
     <div id="dns-result" class="tp-status" hidden></div>
     <div id="dns-list" class="tp-dns-list"></div>
     <div class="tp-err" hidden></div>`;
-  uiDialog({ title: "域名解析", html, okText: "关闭", fluid: true });
+  uiDialog({ title: "域名解析", html, okText: "关闭", fluid: true, sticky: "dns" });
   const body = $("modal-body"), err = () => body.querySelector(".tp-err");
   $("dns-run").onclick = async () => {
     const domain = $("dns-input").value.trim();
@@ -890,7 +890,7 @@ window.openModbusRtuTool = function () {
       <div class="tool-err" id="tool-err" hidden></div>
     </div>
     <div class="tp-err" hidden></div>`;
-  uiDialog({ title: "Modbus RTU 调试", html, okText: "关闭", fluid: true }).then(() => { curToolKind = null; });
+  uiDialog({ title: "Modbus RTU 调试", html, okText: "关闭", fluid: true, sticky: "modbus-rtu" }).then(() => { curToolKind = null; });
   const body = $("modal-body"), err = () => body.querySelector(".tp-err");
   fillToolCom($("mr-com"), "");
   fillToolCom($("tool-com"), cfg.serialPort);
@@ -957,7 +957,7 @@ window.openModbusTcpTool = function () {
       <div class="tool-err" id="tool-err" hidden></div>
     </div>
     <div class="tp-err" hidden></div>`;
-  uiDialog({ title: "Modbus TCP 调试", html, okText: "关闭", fluid: true }).then(() => { curToolKind = null; });
+  uiDialog({ title: "Modbus TCP 调试", html, okText: "关闭", fluid: true, sticky: "modbus-tcp" }).then(() => { curToolKind = null; });
   const body = $("modal-body"), err = () => body.querySelector(".tp-err");
   fillToolBind($("tool-bind"), cfg.bind);
   tpMbBindReqRows("mt");
@@ -1000,7 +1000,7 @@ window.openCrcTool = function () {
     <div class="tp-row"><label>XOR8（异或）</label><input type="text" id="crc-xor" readonly /></div>
     <div class="tp-hint">CRC16/Modbus 为 RTU 帧 CRC（低字节在前发送）；用于手工拼帧校验或解析设备报文。</div>
     <div class="tp-err" hidden></div>`;
-  uiDialog({ title: "CRC / 校验计算", html, okText: "关闭", fluid: true });
+  uiDialog({ title: "CRC / 校验计算", html, okText: "关闭", fluid: true, sticky: "crc" });
   const body = $("modal-body"), err = () => body.querySelector(".tp-err");
   body.querySelectorAll(".tp-copy").forEach((b) => {
     b.onclick = async () => { await invoke("clipboard_write", { text: $(b.dataset.target).value }).catch(() => {}); };
@@ -1075,7 +1075,7 @@ window.openFloatHexTool = function () {
   const html = tpFloatSection("f32", "Float 单精度 (float32)", 32, 8) +
                tpFloatSection("f64", "Double 双精度 (float64)", 64, 11) +
                '<div class="tp-err" hidden></div>';
-  uiDialog({ title: "浮点数 ↔ 十六进制", html, okText: "关闭", fluid: true });
+  uiDialog({ title: "浮点数 ↔ 十六进制", html, okText: "关闭", fluid: true, sticky: "floathex" });
   const body = $("modal-body"), err = () => body.querySelector(".tp-err");
 
   body.querySelectorAll(".tp-copy").forEach((b) => {

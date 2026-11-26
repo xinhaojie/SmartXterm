@@ -3132,7 +3132,7 @@ function openToolDialog(kind) {
     </div>
     <button type="button" id="tool-act" class="tool-act">启动服务</button>
     <div class="tool-err" id="tool-err" hidden></div>`;
-  uiDialog({ title: meta.title, html, okText: "关闭", fluid: true });
+  uiDialog({ title: meta.title, html, okText: "关闭", fluid: true, sticky: "svc-" + kind });
   fillToolBind($("tool-bind"), cfg.bind);
   $("tool-pick").onclick = async () => {
     const dir = await invoke("pick_folder", { title: "选择服务目录" }).catch(() => "");
@@ -3226,7 +3226,7 @@ function openTcpUdpDialog() {
     </div>
     <button type="button" id="tool-act" class="tool-act">启动</button>
     <div class="tool-err" id="tool-err" hidden></div>`;
-  uiDialog({ title: "TCP/UDP 调试助手", html, okText: "关闭", fluid: true }).then(() => { curToolKind = null; });
+  uiDialog({ title: "TCP/UDP 调试助手", html, okText: "关闭", fluid: true, sticky: "tcpudp" }).then(() => { curToolKind = null; });
   fillToolBind($("tool-bind"), cfg.bind);
   $("tool-mode").value = cfg.mode || "tcp-server";
   $("tool-hex").onchange = () => { toolHexView = $("tool-hex").checked; };
@@ -3291,7 +3291,7 @@ function openNetSerialDialog() {
     </div>
     <button type="button" id="tool-act" class="tool-act">启动透传</button>
     <div class="tool-err" id="tool-err" hidden></div>`;
-  uiDialog({ title: "串口网络透传", html, okText: "关闭", fluid: true }).then(() => { curToolKind = null; });
+  uiDialog({ title: "串口网络透传", html, okText: "关闭", fluid: true, sticky: "netserial" }).then(() => { curToolKind = null; });
   fillToolBind($("tool-bind"), cfg.bind);
   fillToolCom($("tool-com"), cfg.serialPort);
   $("tool-hex").onchange = () => { toolHexView = $("tool-hex").checked; };
@@ -3383,6 +3383,63 @@ $("mi-import-cfg").onclick = async () => {
     stNotify(`导入配置失败：${e}`, true);
   }
 };
+
+// ---------------------------------------------------------------- 数据目录（整个 com.xhj.smartxterm 搬家，含 WebView2 localStorage）
+async function openDataDirDialog() {
+  let cur = "";
+  try { cur = await invoke("data_dir_get"); } catch { /* 忽略 */ }
+  const state = cur
+    ? `<span class="dd-on">已自定义：${esc(cur)}\\com.xhj.smartxterm</span>`
+    : `<span class="dd-off">系统默认目录（未修改，行为与原来完全相同）</span>`;
+  const html = `
+    <div class="dlg-msg">把软件的数据目录放到其他位置（例如 D 盘）。重装系统后只要该目录保留，历史连接、快捷命令、主题、收藏、主机指纹等全部数据都不受影响。</div>
+    <div class="dd-state">当前状态：${state}</div>
+    <div class="dd-actions">
+      <button type="button" class="btn" id="dd-pick">选择新目录…</button>
+      <button type="button" class="btn" id="dd-copy">仅复制旧数据到新目录</button>
+      <button type="button" class="btn danger" id="dd-reset">恢复默认目录</button>
+    </div>
+    <div class="dd-note">切换目录需重启软件后生效；新目录下会自动建立 com.xhj.smartxterm 子目录。密码仍存系统凭据管理器，不写入该目录。服务商用软件请放在有写权限的位置。</div>`;
+  uiDialog({ title: "数据目录", html, okText: "关闭", width: 560 });
+  const askRestart = async (msg) => {
+    if (await uiConfirm("需要重启", msg, "立即重启")) invoke("app_restart").catch(() => {});
+  };
+  $("dd-pick").onclick = async () => {
+    try {
+      const dir = await invoke("pick_folder", { title: "选择数据存放根目录" });
+      if (!dir) return;
+      const mig = await uiDialog({
+        title: "迁移旧数据",
+        message: "是否把当前数据复制到新目录？建议复制，否则新目录初始为空。",
+        okText: "复制旧数据", cancel: true,
+      });
+      if (mig) {
+        const n = await invoke("data_dir_migrate", { toRoot: dir });
+        stNotify(`已复制 ${n} 个文件到新目录`);
+      }
+      const res = await invoke("data_dir_set", { path: dir });
+      stNotify(`数据目录已设为：${res}`);
+      await askRestart("数据目录已切换，重启后生效。现在重启？");
+    } catch (e) { stNotify(`设置数据目录失败：${e}`, true); }
+  };
+  $("dd-copy").onclick = async () => {
+    try {
+      const dir = await invoke("pick_folder", { title: "选择要复制到的根目录" });
+      if (!dir) return;
+      const n = await invoke("data_dir_migrate", { toRoot: dir });
+      stNotify(`已复制 ${n} 个文件到 ${dir}\\com.xhj.smartxterm`);
+    } catch (e) { stNotify(`复制数据失败：${e}`, true); }
+  };
+  $("dd-reset").onclick = async () => {
+    try {
+      if (!await uiConfirm("恢复默认", "停止使用自定义数据目录，下次启动回到系统默认位置；已有数据文件不会被删除。", "恢复默认")) return;
+      await invoke("data_dir_clear");
+      stNotify("已恢复默认数据目录");
+      await askRestart("下次启动生效，现在重启？");
+    } catch (e) { stNotify(`恢复默认失败：${e}`, true); }
+  };
+}
+$("mi-data-dir").onclick = () => openDataDirDialog();
 
 // ---------------------------------------------------------------- 终端外观设置（背景色/字体颜色/字体/字号，localStorage 持久化）
 
@@ -3517,14 +3574,34 @@ $("mi-term-appearance").onclick = async () => {
 // 已填内容与运行状态保留），可选执行 onReopen 回调（如刷新服务状态），返回 false
 const toolBuilt = {};
 function reopenTool(key, title, onReopen) {
-  if (toolBuilt[key]) {
+  // 只有当前 body 仍属于本工具时才能安全复用（否则中间开过别的弹窗，内容已被覆盖，
+  // 直接复用会显示错工具的内容）——此时回退到完整重建，保证页面和事件绑定正确
+  if (toolBuilt[key] && $("modal-body").dataset.sticky === key) {
     uiDialog({ title: title || "工具", okText: "关闭", fluid: true, sticky: key });
     if (onReopen) { try { onReopen(); } catch (e) { /* 忽略 */ } }
     return false;
   }
   toolBuilt[key] = true;
-  return true;
+  return true;  // 调用方首次构建时会传 sticky:key，由 uiDialog 打标记
 }
+
+// ---------------------------------------------------------------- 工具弹窗尺寸持久化（localStorage，跨重启）
+// 每个工具按 sticky key 独立记住长宽：拖动后关闭保存，下次打开直接恢复
+const LS_TOOL_SIZE = "tool_size_";
+function saveToolSize(key, mbox) {
+  if (!key) return;
+  try { localStorage.setItem(LS_TOOL_SIZE + key, JSON.stringify({ w: mbox.style.width, h: mbox.style.height })); }
+  catch { /* 隐私模式忽略 */ }
+}
+function loadToolSize(key) {
+  try { const s = localStorage.getItem(LS_TOOL_SIZE + key); return s ? JSON.parse(s) : null; }
+  catch { return null; }
+}
+// 直接关闭软件时兜底保存当前工具尺寸
+window.addEventListener("beforeunload", () => {
+  const body = $("modal-body");
+  if (body) saveToolSize(body.dataset.sticky, $("modal-box"));
+});
 
 // ---------------------------------------------------------------- 通用弹窗（Promise 化，替代原生 prompt/confirm/alert）
 
@@ -3533,22 +3610,39 @@ function reopenTool(key, title, onReopen) {
 function uiDialog(opts) {
   return new Promise((resolve) => {
     const mask = $("modal-mask");
-    // fluid 工具弹窗：默认 720px 合理宽度（opts.width 可覆盖），不超窗口可用宽度，可拖拽；每次打开重置上次的拖拽尺寸
     const mbox = $("modal-box");
     const fluid = !!opts.fluid;
-    mbox.classList.toggle("modal-fluid", fluid);
-    mbox.style.height = "";
-    if (fluid) {
-      mbox.style.width = Math.max(400, Math.min(opts.width || 720, window.innerWidth - 40)) + "px";
-    } else {
-      mbox.style.width = opts.width ? opts.width + "px" : "";
-    }
     const body = $("modal-body");
-    let input = null, input2 = null, checkbox = null, sel = null, numBox = null; // 声明在重建块外，供按钮闭包访问
     const stickyKey = opts.sticky || null;
+    // 覆盖前保存上一个 sticky 工具的尺寸（切换到别的工具或普通弹窗时）
+    const oldSticky = body.dataset.sticky;
+    if (oldSticky && oldSticky !== stickyKey) saveToolSize(oldSticky, mbox);
+    const reopenSame = !!stickyKey && oldSticky === stickyKey;
+    mbox.classList.toggle("modal-fluid", fluid);
+    // 先给默认值（普通弹窗每次重置），再用持久化的上次尺寸覆盖工具弹窗
+    if (!reopenSame) {
+      mbox.style.height = "";
+      if (fluid) {
+        mbox.style.width = Math.max(400, Math.min(opts.width || 720, window.innerWidth - 40)) + "px";
+      } else {
+        mbox.style.width = opts.width ? opts.width + "px" : "";
+      }
+    }
+    if (fluid && stickyKey) {
+      const saved = loadToolSize(stickyKey);
+      if (saved) {
+        if (saved.w) mbox.style.width = saved.w;
+        if (saved.h) mbox.style.height = saved.h;
+      }
+    }
+    let input = null, input2 = null, checkbox = null, sel = null, numBox = null; // 声明在重建块外，供按钮闭包访问
+    // 本次调用是否携带新内容：sticky 重开不带内容时不能清空 body，否则只剩标题和按钮
+    const hasBodyContent = !!(opts.message || opts.html || opts.input || opts.input2 || opts.checkbox || opts.number || opts.select);
     const rebuilt = !stickyKey || body.dataset.sticky !== stickyKey;
+    // 普通弹窗会覆盖 body，清掉旧标记，避免之后误判为“同一工具重开”而复用错内容
     if (stickyKey) body.dataset.sticky = stickyKey;
-    if (rebuilt) {
+    else if (rebuilt) delete body.dataset.sticky;
+    if (rebuilt && (!stickyKey || hasBodyContent)) {
     $("modal-title-text").textContent = opts.title || "提示";
     body.innerHTML = "";
     if (opts.message) {
@@ -3630,6 +3724,7 @@ function uiDialog(opts) {
     const finish = (val) => {
       if (done) return;
       done = true;
+      saveToolSize(body.dataset.sticky, mbox);
       mask.hidden = true;
       mask.onclick = null;
       resolve(val);
@@ -3758,16 +3853,18 @@ $("mi-guide").onclick = () => {
       sec("③ 终端操作",
         "选中文字后 <b>Ctrl+C</b> 或<b>右键</b>复制（成功后自动取消选中高亮），<b>右键无选中时粘贴</b>（无选中时 Ctrl+C 发送中断）；<b>Ctrl+V</b> 也可粘贴。终端直接键入，字符实时发往服务器；「选项 → 终端外观」可开关关键词高亮。") +
       sec("④ SFTP 文件管理",
-        "左侧「SFTP」页浏览远程目录：<b>双击目录进入</b>、双击文件下载、路径栏回车跳转。把本地文件或文件夹<b>拖入终端窗口</b>即上传到当前目录（用屏幕外桥接窗口接收系统拖放，标签拖动不受影响）；暂不支持从 SFTP 反向拖出。<b>传目录</b>可递归上下传，传输中可点状态栏「取消」。进度与结果会以括号形式<b>跟在状态栏目录后面</b>，失败时标红。勾选「自动切换」后终端里 cd 会带动 SFTP 同步切目录。") +
+        "左侧「SFTP」页浏览远程目录：<b>双击目录进入</b>、双击文件下载、路径栏回车跳转。把本地文件或文件夹<b>拖入终端窗口</b>即上传到当前目录（用屏幕外桥接窗口接收系统拖放，标签拖动不受影响）；暂不支持从 SFTP 反向拖出。<b>传目录</b>可递归上下传，传输中可点状态栏「取消」。进度与结果显示在<b>状态栏右侧独立结果区</b>，失败时红色、超时自动消失。勾选「自动切换」后终端里 cd 会带动 SFTP 同步切目录。") +
       sec("⑤ 快捷命令",
         "左侧「快捷命令」页可分组管理常用命令，<b>点击即发送</b>到当前终端执行；可设置自动执行与循环间隔。终端下方命令条悬停可在指针上方看完整命令，按住鼠标左右拖动滚动，位置在本次运行期间保持。支持整组或全部命令导入/导出 JSON，右键可更换图标。") +
       sec("⑥ 多窗格（同步输入）",
         "「视图」菜单切换单/双/四窗格：子窗格右上角 ✕ 关闭该会话，其余会话自动前移压实，腾出的窗格显示首页。开启「同步输入」后，焦点终端敲入的命令同时广播到其他窗格的会话执行。") +
       sec("⑦ 侧边栏与弹窗",
-        "左上角 <b>« / »</b> 折叠/展开侧边栏，分隔条可拖宽。工具弹窗默认 720px、可拖拽改大小，关闭按钮在右下角；点遮罩不会关闭，已填内容与已启动的服务在关闭弹窗后仍保留（程序退出才清理）。") +
+        "左上角 <b>« / »</b> 折叠/展开侧边栏，分隔条可拖宽。工具弹窗默认 720px、可拖拽改大小，每个工具分别记住上次的尺寸（重启后仍生效），关闭按钮在右下角；点遮罩不会关闭，已填内容与已启动的服务在关闭弹窗后仍保留（程序退出才清理）。") +
       sec("⑧ 工具菜单",
         "<b>网络/文件服务</b>：HTTP / FTP / TFTP 文件服务、TCP/UDP 调试助手、串口网络透传，可一键启停并显示运行状态。<b>协议调试</b>：Modbus RTU / TCP 主站请求与从站/服务器模拟（支持 01/02/03/04/05/06/0F/10 功能码、寄存器在线读写）、CRC 校验计算。<b>数据工具</b>：JSON/INI/XML/TOML 格式化、HEX 编辑器（支持整行编辑）、<b>浮点数 ↔ 十六进制</b>（float32/float64 双向转换，符号/指数/尾数分色）。<b>其他</b>：二维码/条码、IP 查询（留空查本机）、域名解析。") +
-      sec("⑨ 状态条与安全",
+      sec("⑨ 数据目录（重装不丢）",
+        "「选项 → 数据目录」可把整个数据目录（含 WebView2 的 localStorage）放到其他盘符/目录，新目录下建立 com.xhj.smartxterm 子目录。切换时建议先「复制旧数据」，再选新目录并重启生效；重装系统后只要该目录保留，历史连接/快捷命令/主题/指纹等全部还在。<b>不设置时行为与原来完全相同</b>，仍用系统默认目录。「恢复默认目录」只取消设置，不删除已复制的数据。") +
+      sec("⑩ 状态条与安全",
         "底部状态条显示连接状态、SFTP 当前目录与传输结果，复制/粘贴及导入导出等轻量提示也在右侧显示、无需点确认；SSH 会话可看 CPU/内存/磁盘悬浮趋势图；状态项过多可按住鼠标左右拖动，位置在本次运行期间保持。首次连接会弹出<b>主机指纹确认</b>（SHA256），信任保存后每次连接自动校验，防止中间人攻击；指纹变更时明确告警。") +
       `</div>`,
   });

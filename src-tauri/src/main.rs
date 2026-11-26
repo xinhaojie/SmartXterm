@@ -17,7 +17,9 @@ mod crypto;
 mod datafmt;
 mod hexedit;
 mod nettool;
+mod datadir;
 
+use datadir::{data_dir_clear, data_dir_get, data_dir_migrate, data_dir_set};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -40,6 +42,12 @@ use nettool::{net_barcode_svg, net_dns_resolve, net_ip_query, net_qrcode_png, ne
 #[tauri::command]
 fn app_version() -> String {
     env!("CARGO_PKG_VERSION").into()
+}
+
+/// 重启软件（切换数据目录后调用，让目录重定向生效）
+#[tauri::command]
+fn app_restart(app: AppHandle) {
+    app.restart();
 }
 
 /// 读取系统剪贴板文本（走后端 arboard，绕过 WebView2 权限弹窗）
@@ -454,6 +462,14 @@ fn sysmon_stop(state: State<ssh::SshState>, id: u32) {
 
 fn main() {
     relocate_webview2_loader();
+    // 数据目录重定向：若用户设置了自定义数据根目录，把整个 com.xhj.smartxterm
+    // （含 WebView2 localStorage）指过去，必须发生在 generate_context 之后、Builder 之前
+    let mut context = tauri::generate_context!();
+    if let Some(root) = datadir::configured_data_root() {
+        let data = datadir::effective_data_dir(&root);
+        context.config_mut().app.app_directories_override =
+            Some(tauri::utils::config::AppDirectoriesOverride::Root(data));
+    }
     tauri::Builder::default()
         .manage(ssh::SshState::default())
         .manage(tools::ToolManager::default())
@@ -486,6 +502,11 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             app_version,
+            app_restart,
+            data_dir_get,
+            data_dir_set,
+            data_dir_clear,
+            data_dir_migrate,
             clipboard_read,
             clipboard_write,
             pick_save_path,
@@ -558,6 +579,6 @@ fn main() {
             drop_bridge_park,
             drop_bridge_event,
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running tauri application");
 }
