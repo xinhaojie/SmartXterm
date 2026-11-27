@@ -13,6 +13,7 @@
       <div class="menu-drop" hidden>
         <div class="menu-entry" id="mi-term-appearance">终端外观</div>
         <div class="menu-entry" id="mi-data-dir">数据目录</div>
+        <div class="menu-entry" id="mi-restore-cmds">恢复内置快捷命令</div>
         <div class="menu-entry" id="mi-save-cfg">保存配置</div>
         <div class="menu-entry" id="mi-import-cfg">导入配置</div>
       </div>
@@ -105,7 +106,6 @@
       <div id="side-panel">
       <!-- 标签 1：历史连接树 -->
       <div class="stab-page" id="stab-sessions">
-        <div class="side-title">会话 <span class="recent-hint">(双击连接 · 右键管理)</span></div>
         <div id="side-history"></div>
         <div class="side-bottom">
           <button id="btn-grp-add" class="btn small">＋ 新建分组</button>
@@ -119,6 +119,11 @@
           <span id="sftp-time" title="当前目录最后获取时间"></span>
           <button id="btn-up" class="btn small" title="上级目录">↑</button>
           <button id="btn-refresh" class="btn small" title="刷新">⟳</button>
+        </div>
+        <div id="sftp-head">
+          <span class="f-icon"></span>
+          <span class="sh-col" data-key="name">名称 <i class="sh-arrow"></i></span>
+          <span class="sh-col sh-size-col" data-key="size">大小 <i class="sh-arrow"></i></span>
         </div>
         <div id="sftp-list"></div>
         <div class="ops-row">

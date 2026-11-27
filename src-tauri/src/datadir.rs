@@ -10,6 +10,8 @@ use tauri::{AppHandle, Manager};
 const PTR_FILE: &str = "smartxterm-datadir.txt";
 /// 数据目录名：用户选的根目录下仍用这个 subdirectory，便于识别
 const DATA_SUBDIR: &str = "com.xhj.smartxterm";
+/// 迁移完成标志（位于新数据目录内）：内容为旧默认目录路径，供启动时清理
+const MIGRATED_FLAG: &str = ".smartxterm-migrated";
 
 fn exe_dir() -> Result<PathBuf, String> {
     std::env::current_exe()
@@ -112,6 +114,14 @@ pub fn data_dir_migrate(app: AppHandle, to_root: String) -> Result<usize, String
     if from_local.exists() && from_local != from {
         copy_tree(&from_local, &to, &mut count)?;
     }
+    // 写迁移标志：记录旧默认目录路径。下次启动时 WebView2 已指向新目录，
+    // 旧目录无占用可干净删除；只有走过复制流程才会写这个标志，避免未复制就切换导致数据丢失。
+    let mut old_dirs = vec![from.to_string_lossy().to_string()];
+    if from_local.exists() && from_local != from {
+        old_dirs.push(from_local.to_string_lossy().to_string());
+    }
+    fs::write(to.join(MIGRATED_FLAG), old_dirs.join("\n").as_bytes())
+        .map_err(|e| format!("写入迁移标志失败: {e}"))?;
     Ok(count)
 }
 
@@ -134,4 +144,60 @@ fn copy_tree(from: &Path, to: &Path, count: &mut usize) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+
+// ---------------------------------------------------------------- 启动时清理旧默认目录
+
+/// 判断两路径是否重叠（相同或互为父子），避免误删新目录
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a == b || a.starts_with(b) || b.starts_with(a)
+}
+
+/// 尽力删除目录内所有内容，返回成功删除的条目数
+fn remove_tree_content(dir: &Path) -> usize {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return 0,
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        let ok = if is_dir { fs::remove_dir_all(&p) } else { fs::remove_file(&p) };
+        if ok.is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// 启动时检查：配置了新目录 + 已复制旧数据（标志存在）+ 旧默认目录仍存在 → 删除旧数据。
+/// 此时 WebView2 已指向新目录，旧目录无文件占用；三个条件缺一不可，绝不误删未迁移的数据。
+#[tauri::command]
+pub fn data_dir_cleanup_default() -> Result<usize, String> {
+    let root = match configured_data_root() {
+        Some(r) => r,
+        None => return Ok(0), // 未配置：行为与原来完全相同
+    };
+    let new_data = effective_data_dir(&root);
+    let flag = new_data.join(MIGRATED_FLAG);
+    let text = match fs::read_to_string(&flag) {
+        Ok(t) => t,
+        Err(_) => return Ok(0), // 没复制过：旧数据保留
+    };
+    let mut removed = 0usize;
+    for line in text.lines() {
+        let raw = line.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let old = PathBuf::from(raw);
+        if !old.exists() || paths_overlap(&old, &new_data) {
+            continue;
+        }
+        removed += remove_tree_content(&old);
+    }
+    let _ = fs::remove_file(&flag);
+    Ok(removed)
 }

@@ -3,6 +3,48 @@
 version = 4
 
 [[package]]
+name = "SmartXterm"
+version = "2.2.1"
+dependencies = [
+ "aes",
+ "aes-gcm",
+ "arboard",
+ "async-trait",
+ "axum",
+ "barcoders",
+ "base64 0.22.1",
+ "cbc",
+ "chrono",
+ "cipher",
+ "configparser",
+ "if-addrs",
+ "keyring",
+ "libunftp",
+ "md-5 0.10.6",
+ "pbkdf2",
+ "qrcodegen",
+ "quick-xml 0.37.5",
+ "rand",
+ "rfd",
+ "rsa",
+ "russh",
+ "russh-sftp",
+ "serde",
+ "serde_json",
+ "serialport",
+ "sha2 0.10.9",
+ "tauri",
+ "tauri-build",
+ "tokio",
+ "toml_edit 0.22.27",
+ "tower-http",
+ "unftp-core",
+ "unftp-sbe-fs",
+ "ureq",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4917,48 +4959,6 @@ name = "smallvec"
 version = "1.16.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "149309498a5f7334b12ddae0cad8aba81ce785fe91755068867e017cf98fee46"
-
-[[package]]
-name = "smartxterm"
-version = "2.1.0"
-dependencies = [
- "aes",
- "aes-gcm",
- "arboard",
- "async-trait",
- "axum",
- "barcoders",
- "base64 0.22.1",
- "cbc",
- "chrono",
- "cipher",
- "configparser",
- "if-addrs",
- "keyring",
- "libunftp",
- "md-5 0.10.6",
- "pbkdf2",
- "qrcodegen",
- "quick-xml 0.37.5",
- "rand",
- "rfd",
- "rsa",
- "russh",
- "russh-sftp",
- "serde",
- "serde_json",
- "serialport",
- "sha2 0.10.9",
- "tauri",
- "tauri-build",
- "tokio",
- "toml_edit 0.22.27",
- "tower-http",
- "unftp-core",
- "unftp-sbe-fs",
- "ureq",
- "windows-sys 0.52.0",
-]
 
 [[package]]
 name = "snafu"

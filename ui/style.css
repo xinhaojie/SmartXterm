@@ -302,14 +302,6 @@ body.side-hidden #side-splitter { display: none; }
   min-height: 0;
   overflow: hidden;
 }
-.side-title {
-  padding: 4px 10px;
-  font-weight: 700;
-  font-size: 13.5px;
-  color: var(--text-dim);
-  border-bottom: 1px solid color-mix(in srgb, var(--border) 40%, transparent);
-  user-select: none;
-}
 #side-history {
   flex: 1;
   overflow-y: auto;
@@ -341,7 +333,10 @@ body.side-hidden #side-splitter { display: none; }
   padding: 8px 10px;
   color: var(--text-dim);
   font-size: 13px;
+  text-align: center;
 }
+#side-history .side-empty:not(:first-child),
+#cmd-list .side-empty:not(:first-child) { margin-top: 10px; }
 
 /* ============ 右侧工作区 ============ */
 #right {
@@ -911,6 +906,24 @@ input:focus, select:focus {
 }
 .f-size { width: 76px; text-align: right; color: var(--text-dim); flex-shrink: 0; }
 
+/* SFTP 排序表头：与列表列宽对齐 */
+#sftp-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-dim);
+  user-select: none;
+}
+#sftp-head .sh-col { flex: 1; min-width: 0; cursor: pointer; }
+#sftp-head .sh-col:hover { color: var(--text); }
+#sftp-head .sh-col.active { color: var(--accent); font-weight: 700; }
+#sftp-head .sh-size-col { flex: 0 0 76px; text-align: right; }
+.sh-arrow { font-style: normal; font-size: 10px; }
+
 .ops-row {
   display: flex;
   gap: 4px;
@@ -1172,18 +1185,24 @@ input:focus, select:focus {
   white-space: nowrap;
 }
 .grp-count {
-  font-size: 11.5px;
-  color: var(--text-dim);
-  background: color-mix(in srgb, var(--border) 35%, transparent);
-  border-radius: 8px;
-  padding: 0 6px;
+  min-width: 22px;
+  text-align: center;
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;   /* 数字等宽，多组对齐更整齐 */
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 13%, var(--panel-head));
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+  border-radius: 10px;
+  padding: 0 5px;
   line-height: 15px;
   flex-shrink: 0;
 }
 .grp-ops {
   display: flex;
+  align-items: center;
   flex-shrink: 0;
-  width: 44px;              /* 固定宽度：默认分组无删除按钮时计数也对齐 */
+  min-width: 20px;          /* 只给计数留位置，把空间让给分组名 */
   justify-content: flex-end;
   gap: 2px;
 }
@@ -1191,19 +1210,19 @@ input:focus, select:focus {
   padding: 0 4px;
   border-radius: 3px;
   color: var(--accent);
-  visibility: hidden;
+  display: none;            /* 平时不占宽度，把空间让给分组名 */
   flex-shrink: 0;
 }
-.grp-head:hover .grp-run { visibility: visible; }
+.grp-head:hover .grp-run { display: inline; }
 .grp-run:hover { background: var(--row-hover); }
 .grp-edit, .grp-del {
   padding: 0 4px;
   border-radius: 3px;
   color: var(--text-dim);
-  visibility: hidden;
+  display: none;            /* 同上：悬停时才出现，避免挤占分组名 */
   flex-shrink: 0;
 }
-.grp-head:hover .grp-edit, .grp-head:hover .grp-del { visibility: visible; }
+.grp-head:hover .grp-edit, .grp-head:hover .grp-del { display: inline; }
 .grp-edit:hover, .grp-del:hover { color: var(--danger); background: var(--row-hover); }
 .grp-items { border-left: 1px dashed color-mix(in srgb, var(--border) 60%, transparent); margin-left: 16px; }
 .grp-items .side-item { padding-left: 8px; }
@@ -1211,6 +1230,11 @@ input:focus, select:focus {
 .tree-item-icon { flex-shrink: 0; }
 .grp-add { margin: 8px; }
 .side-empty { text-align: center; }
+
+/* 侧边栏拖拽排序：源行半透明，落点用上下边线提示插入位置 */
+#side-history .dragging, #cmd-list .dragging { opacity: 0.4; }
+#side-history .drag-over-top, #cmd-list .drag-over-top { box-shadow: inset 0 2px 0 var(--accent); }
+#side-history .drag-over-bottom, #cmd-list .drag-over-bottom { box-shadow: inset 0 -2px 0 var(--accent); }
 
 /* ============ 右键菜单 ============ */
 #ctx-menu {
@@ -1287,6 +1311,9 @@ input:focus, select:focus {
 }
 #st-progress.sticky { background: color-mix(in srgb, var(--accent) 14%, transparent); }
 #st-right { color: var(--text-dim); opacity: 0.85; }
+.about-link { color: var(--accent); text-decoration: none; border-bottom: 1px dashed var(--accent); }
+.about-link:hover { text-decoration: none; filter: brightness(1.2); }
+.about-hint { margin-top: 8px; color: var(--text-dim); font-size: 11.5px; }
 
 /* ============ 弹窗（自定义 Promise 化对话框，替代原生 prompt/confirm/alert） ============ */
 #modal-mask {

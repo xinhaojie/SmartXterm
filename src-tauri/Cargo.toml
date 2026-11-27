@@ -1,6 +1,6 @@
 [package]
-name = "smartxterm"
-version = "2.2.0"
+name = "SmartXterm"
+version = "2.2.1"
 edition = "2021"
 
 [build-dependencies]

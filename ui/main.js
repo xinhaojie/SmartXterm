@@ -1478,6 +1478,72 @@ function filteredHistory() {
   );
 }
 
+// ---------------------------------------------------------------- 侧边栏拖拽排序（分组 / 组内条目）
+// 同类之间拖动：分组拖分组、条目拖同组条目；顺序即时写入 localStorage，刷新后保持。
+// 两种列表共用一套逻辑，由 opts 提供对应数据的读取、保存和重渲染函数。
+let sideDrag = null;
+
+function histKey(h) {
+  return `${h.kind || "ssh"}\u0000${h.host}\u0000${h.port}\u0000${h.username}`;
+}
+
+// 按 keyFn 生成的键把 src 移到 dst 前/后；keyFn 可接收元素下标（命令项用下标做键）
+function moveSideItem(arr, srcKey, dstKey, before, keyFn) {
+  const find = (key) => { let at = -1; arr.forEach((x, i) => { if (keyFn(x, i) === key) at = i; }); return at; };
+  const from = find(srcKey), dst = find(dstKey);
+  if (from < 0 || dst < 0 || from === dst) return false;
+  const [moved] = arr.splice(from, 1);
+  let to = find(dstKey);
+  if (!before) to++;
+  arr.splice(to, 0, moved);
+  return true;
+}
+
+function bindSideDrag(el, type, gid, key, opts) {
+  el.draggable = true;
+  el.addEventListener("dragstart", (ev) => {
+    sideDrag = { type, gid, key };
+    try { ev.dataTransfer.setData("text/plain", key || gid); ev.dataTransfer.effectAllowed = "move"; } catch (_) {}
+    el.classList.add("dragging");
+  });
+  el.addEventListener("dragend", () => {
+    sideDrag = null;
+    el.classList.remove("dragging");
+    document.querySelectorAll(".drag-over-top,.drag-over-bottom")
+      .forEach((x) => x.classList.remove("drag-over-top", "drag-over-bottom"));
+  });
+  el.addEventListener("dragover", (ev) => {
+    if (!sideDrag || sideDrag.type !== type) return;
+    if (type === "item" && sideDrag.gid !== gid) return;   // 条目只在同组内排序
+    ev.preventDefault();
+    ev.stopPropagation();
+    const r = el.getBoundingClientRect();
+    const before = ev.clientY < r.top + r.height / 2;
+    el.classList.toggle("drag-over-top", before);
+    el.classList.toggle("drag-over-bottom", !before);
+  });
+  el.addEventListener("dragleave", () => el.classList.remove("drag-over-top", "drag-over-bottom"));
+  el.addEventListener("drop", (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    el.classList.remove("drag-over-top", "drag-over-bottom");
+    const d = sideDrag;
+    sideDrag = null;
+    if (!d || d.type !== type || d.key === key) return;
+    if (type === "item" && d.gid !== gid) return;
+    const r = el.getBoundingClientRect();
+    const before = ev.clientY < r.top + r.height / 2;
+    const arr = opts.load();
+    if (moveSideItem(arr, d.key, key, before, opts.keyFn)) opts.save(arr);
+    opts.after();
+  });
+  // 行内图标按钮不参与拖动
+  el.querySelectorAll(".grp-run,.grp-edit,.grp-del").forEach((x) => {
+    x.draggable = false;
+    x.addEventListener("dragstart", (ev) => ev.preventDefault());
+  });
+}
+
 // ---------------------------------------------------------------- 右键菜单（历史连接管理）
 
 const ctxMenu = document.createElement("div");
@@ -1572,9 +1638,6 @@ function renderHistory() {
   box.innerHTML = "";
   const all = loadHistory();
   const groups = loadGroups();
-  if (all.length === 0 && groups.length <= 1) {
-    box.innerHTML = `<div class="side-empty">暂无历史连接<br/>连接成功后自动记录</div>`;
-  }
   for (const g of groups) {
     const items = all.filter((h) => (h.group || "default") === g.id);
     const head = document.createElement("div");
@@ -1582,10 +1645,9 @@ function renderHistory() {
     head.innerHTML = `<span class="tree-toggle">${g.collapsed ? "[+]" : "[-]"}</span>` +
       `<span class="tree-icon">${g.collapsed ? "📁" : "📂"}</span>` +
       `<span class="grp-name" title="${esc(g.name)}">${esc(g.name)}</span>` +
-      `<span class="grp-count">${items.length}</span>` +
       `<span class="grp-ops"><span class="grp-edit" title="重命名分组">✎</span>` +
       (g.id === "default" ? "" : `<span class="grp-del" title="删除分组（记录移入默认）">×</span>`) +
-      `</span>`;
+      `<span class="grp-count">${items.length}</span>` + `</span>`;
     head.onclick = () => {
       g.collapsed = !g.collapsed;
       saveGroups(loadGroups().map((x) => (x.id === g.id ? { ...x, collapsed: g.collapsed } : x)));
@@ -1616,6 +1678,9 @@ function renderHistory() {
         ...(g.id === "default" ? [] : [{ label: "🗑 删除分组", fn: () => del.onclick(ev) }]),
       ]);
     };
+    bindSideDrag(head, "group", g.id, g.id, {
+      load: loadGroups, save: saveGroups, keyFn: (x) => x.id, after: renderHistory,
+    });
     box.appendChild(head);
 
     if (!g.collapsed && items.length > 0) {
@@ -1633,10 +1698,17 @@ function renderHistory() {
           ev.stopPropagation();
           showCtx(ev.clientX, ev.clientY, histItemMenu(h));
         };
+        bindSideDrag(item, "item", g.id, histKey(h), {
+          load: loadHistory, save: saveHistoryList, keyFn: (x) => histKey(x), after: renderHistory,
+        });
         wrap.appendChild(item);
       }
       box.appendChild(wrap);
     }
+  }
+  // 空状态提示放在分组下方（目录之后），而不是挤在分组上方
+  if (all.length === 0 && groups.length <= 1) {
+    box.insertAdjacentHTML("beforeend", `<div class="side-empty">暂无历史连接<br/>连接成功后自动记录</div>`);
   }
 }
 
@@ -1769,9 +1841,67 @@ function curSession() {
   return typeof activeId === "number" ? sessions.get(activeId) : null;
 }
 
+// SFTP 列表排序：点击表头在名称/大小之间切换，再点切换顺向/逆向；目录始终排在前面。
+// 排序偏好存 localStorage，对所有会话、所有目录生效，不影响原始数据。
+const SFTP_SORT_KEY = "sftp_sort";
+function loadSftpSort() {
+  try {
+    const v = JSON.parse(localStorage.getItem(SFTP_SORT_KEY) || "{}");
+    return { key: v.key === "size" ? "size" : "name", dir: v.dir === "desc" ? "desc" : "asc" };
+  } catch (e) { return { key: "name", dir: "asc" }; }
+}
+function saveSftpSort(v) { localStorage.setItem(SFTP_SORT_KEY, JSON.stringify(v)); }
+
+function sortedSftpEntries(entries) {
+  const srt = loadSftpSort();
+  const sign = srt.dir === "asc" ? 1 : -1;
+  const collator = new Intl.Collator("zh-CN", { numeric: true, sensitivity: "base" });
+  return [...(entries || [])].sort((a, b) => {
+    if (!!a.is_dir !== !!b.is_dir) return a.is_dir ? -1 : 1;   // 目录恒在文件之前
+    let r = 0;
+    if (srt.key === "size") {
+      r = (Number(a.size) || 0) - (Number(b.size) || 0);
+      if (r === 0) r = collator.compare(a.name, b.name);
+    } else {
+      r = collator.compare(a.name, b.name);
+    }
+    return r * sign;
+  });
+}
+
+function updateSftpHead() {
+  const head = $("sftp-head");
+  if (!head) return;
+  const srt = loadSftpSort();
+  head.querySelectorAll(".sh-col").forEach((el) => {
+    const on = el.dataset.key === srt.key;
+    el.classList.toggle("active", on);
+    const arrow = el.querySelector(".sh-arrow");
+    if (arrow) arrow.textContent = on ? (srt.dir === "asc" ? "▲" : "▼") : "";
+    el.title = `按${el.dataset.key === "name" ? "名称" : "大小"}${srt.dir === "asc" ? "升序" : "降序"}，点击切换`;
+  });
+}
+
+function bindSftpHead() {
+  const head = $("sftp-head");
+  if (!head) return;
+  head.querySelectorAll(".sh-col").forEach((el) => {
+    el.onclick = () => {
+      const cur = loadSftpSort();
+      const key = el.dataset.key;
+      const dir = cur.key === key && cur.dir === "asc" ? "desc" : "asc";
+      saveSftpSort({ key, dir });
+      updateSftpHead();
+      const s = curSession();
+      if (s) renderList(s.entries);
+    };
+  });
+  updateSftpHead();
+}
+
 function renderList(entries) {
   sftpList.innerHTML = "";
-  for (const f of entries) {
+  for (const f of sortedSftpEntries(entries)) {
     const row = document.createElement("div");
     row.className = "sftp-row";
     row.innerHTML = `
@@ -2281,6 +2411,153 @@ function loadCmdGroups() {
 
 function saveCmdGroups(g) { localStorage.setItem(CMD_GROUP_KEY, JSON.stringify(g)); }
 
+// ---------------------------------------------------------------- 内置快捷命令（开发 / 运维常用）
+// 首次启动或内置版本升级时合并进 localStorage；之后与普通命令没有任何区别：
+// 可点击发送、改备注/图标/间隔、切换自动执行、移动分组、删除、随分组导出。
+// 界面不显示"内置"标记；内部仅用固定分组 id 做去重和「恢复内置命令」。
+const BUILTIN_CMD_VERSION = 1;
+const BUILTIN_CMD_GROUPS = [
+  { id: "b_sys",   name: "系统信息",   collapsed: true },
+  { id: "b_proc",  name: "进程管理",   collapsed: true },
+  { id: "b_log",   name: "日志排查",   collapsed: true },
+  { id: "b_net",   name: "网络诊断",   collapsed: true },
+  { id: "b_file",  name: "文件与磁盘", collapsed: true },
+  { id: "b_svc",   name: "服务与计划", collapsed: true },
+  { id: "b_dev",   name: "开发构建",   collapsed: true },
+  { id: "b_docker", name: "容器编排",  collapsed: true },
+  { id: "b_db",    name: "数据库",     collapsed: true },
+  { id: "b_auth",  name: "权限与用户", collapsed: true },
+];
+
+// [备注, 命令, 分组, 自动执行(回车), 图标]
+// 含 <占位符> 的命令默认只输入不回车，改完再手动执行，避免误操作。
+const BUILTIN_CMDS = [
+  // 系统信息
+  ["内核与架构", "uname -a", "b_sys", true, "🖥"],
+  ["系统发行版", "cat /etc/os-release", "b_sys", true, "🐧"],
+  ["主机概览", "hostnamectl", "b_sys", true, "🖥"],
+  ["CPU 信息", "lscpu", "b_sys", true, "🧠"],
+  ["内存使用", "free -h", "b_sys", true, "📊"],
+  ["磁盘空间", "df -hT", "b_sys", true, "💾"],
+  ["负载与运行时长", "uptime", "b_sys", true, "⏱"],
+  ["当前时间", "date '+%F %T %Z'", "b_sys", true, "🕐"],
+  // 进程管理
+  ["进程列表", "ps -ef | head -50", "b_proc", true, "🐧"],
+  ["CPU 占用 Top20", "ps aux --sort=-%cpu | head -20", "b_proc", true, "📊"],
+  ["进程树", "pstree -p", "b_proc", true, "🌳"],
+  ["按名称查进程", "pgrep -a <关键字>", "b_proc", false, "🔍"],
+  ["强制结束进程", "kill -9 <PID>", "b_proc", false, "❌"],
+  ["端口对应进程", "lsof -i :<端口>", "b_proc", false, "🔌"],
+  ["线程级监控", "top -H", "b_proc", true, "📊"],
+  // 日志排查
+  ["系统日志", "tail -f /var/log/messages", "b_log", true, "📋"],
+  ["最近错误日志", "journalctl -xe --no-pager | tail -100", "b_log", true, "📋"],
+  ["跟踪服务日志", "journalctl -u <服务名> -f --no-pager", "b_log", false, "📡"],
+  ["内核日志", "dmesg -T | tail -100", "b_log", true, "🧪"],
+  ["检索错误关键字", "grep -inE 'error|fail|warn' /var/log/messages | tail -50", "b_log", true, "🔍"],
+  ["跟踪指定日志", "tail -f <日志文件>", "b_log", false, "📋"],
+  // 网络诊断
+  ["网卡与地址", "ip addr", "b_net", true, "🌐"],
+  ["路由表", "ip route", "b_net", true, "🌐"],
+  ["监听端口", "ss -tulnp", "b_net", true, "🔌"],
+  ["外网连通", "ping -c 4 8.8.8.8", "b_net", true, "📡"],
+  ["HTTP 响应头", "curl -I https://www.baidu.com", "b_net", true, "🌐"],
+  ["DNS 解析", "nslookup www.baidu.com", "b_net", true, "🔍"],
+  ["端口连通测试", "nc -zv <主机> <端口>", "b_net", false, "🔌"],
+  ["抓包 100 条", "tcpdump -i any -nn -c 100 port 80", "b_net", true, "📡"],
+  // 文件与磁盘
+  ["目录详情", "ls -lah", "b_file", true, "📂"],
+  ["目录大小排序", "du -sh * | sort -h", "b_file", true, "📊"],
+  ["近期修改文件", "find . -type f -mtime -7", "b_file", true, "🔍"],
+  ["全盘查找文件", "find / -name '<文件名>' 2>/dev/null", "b_file", false, "🔍"],
+  ["文件属性", "stat <文件>", "b_file", false, "📋"],
+  ["压缩打包", "tar -czf backup.tar.gz <目录>", "b_file", false, "📦"],
+  ["远程同步", "rsync -avz <源目录>/ <用户>@<主机>:<目标目录>/", "b_file", false, "🔄"],
+  // 服务与计划
+  ["服务列表", "systemctl list-units --type=service", "b_svc", true, "⚙️"],
+  ["服务状态", "systemctl status <服务名>", "b_svc", false, "⚙️"],
+  ["重启服务", "systemctl restart <服务名>", "b_svc", false, "🔄"],
+  ["设置开机自启", "systemctl enable --now <服务名>", "b_svc", false, "✅"],
+  ["定时任务", "crontab -l", "b_svc", true, "⏱"],
+  ["传统服务列表", "service --status-all", "b_svc", true, "⚙️"],
+  // 开发构建
+  ["工作区状态", "git status", "b_dev", true, "🔄"],
+  ["最近提交", "git log --oneline -20", "b_dev", true, "📜"],
+  ["全部分支", "git branch -a", "b_dev", true, "🌿"],
+  ["拉取更新", "git pull --ff-only", "b_dev", true, "⬇"],
+  ["Rust 发布构建", "cargo build --release", "b_dev", true, "🦀"],
+  ["CMake 构建", "cmake --build build -j$(nproc)", "b_dev", true, "🔨"],
+  ["Make 构建", "make -j$(nproc)", "b_dev", true, "🔨"],
+  ["Python 包列表", "python3 -m pip list", "b_dev", true, "🐍"],
+  // 容器编排
+  ["容器列表", "docker ps -a", "b_docker", true, "🐳"],
+  ["镜像列表", "docker images", "b_docker", true, "📦"],
+  ["容器资源", "docker stats --no-stream", "b_docker", true, "📊"],
+  ["跟踪容器日志", "docker logs -f <容器名>", "b_docker", false, "📋"],
+  ["进入容器", "docker exec -it <容器名> sh", "b_docker", false, "🔌"],
+  ["磁盘占用", "docker system df", "b_docker", true, "💾"],
+  ["K8s Pod 列表", "kubectl get pods -A", "b_docker", true, "☸️"],
+  ["K8s 节点资源", "kubectl top nodes", "b_docker", true, "📊"],
+  // 数据库
+  ["MySQL 登录", "mysql -u root -p", "b_db", true, "💾"],
+  ["PostgreSQL 登录", "psql -U postgres", "b_db", true, "🐘"],
+  ["Redis 连通", "redis-cli ping", "b_db", true, "🔥"],
+  ["MongoDB Shell", "mongosh --quiet", "b_db", true, "🍃"],
+  ["SQLite 表列表", "sqlite3 <数据库文件> '.tables'", "b_db", false, "📋"],
+  // 权限与用户
+  ["当前用户", "whoami && id", "b_auth", true, "🔑"],
+  ["添加执行权限", "chmod +x <文件>", "b_auth", false, "🔑"],
+  ["修改属主", "chown -R <用户>:<组> <目录>", "b_auth", false, "🔑"],
+  ["切换 root", "sudo -i", "b_auth", true, "🔑"],
+  ["最近登录", "last -20", "b_auth", true, "📜"],
+  ["密码状态", "passwd -S <用户>", "b_auth", false, "🔑"],
+];
+
+// 合并内置数据：分组按 id 去重、命令按 分组+命令 去重，只补缺失项，不动用户已有数据
+function mergeBuiltinCmds() {
+  let gAdded = 0, cAdded = 0;
+  const gs = loadCmdGroups();
+  const gids = new Set(gs.map((g) => g.id));
+  for (const bg of BUILTIN_CMD_GROUPS) {
+    if (gids.has(bg.id)) continue;
+    gs.push({ id: bg.id, name: bg.name, collapsed: bg.collapsed !== false });
+    gids.add(bg.id); gAdded++;
+  }
+  if (gAdded) saveCmdGroups(gs);
+
+  const list = loadCmds();
+  const seen = new Set(list.map((c) => `${c.group}\u0000${c.cmd}`));
+  for (const [remark, cmd, group, auto, icon] of BUILTIN_CMDS) {
+    const key = `${group}\u0000${cmd}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    list.push({ remark, cmd, group, auto, interval: 1000, icon });
+    cAdded++;
+  }
+  if (cAdded) saveCmds(list);
+  return { gAdded, cAdded };
+}
+
+// 首次运行 / 内置版本升级时补齐；版本号保证用户删掉的内置命令不会在下次启动复活
+function ensureBuiltinCmds() {
+  const KEY = "quick_cmds_builtin_ver";
+  let ver = 0;
+  try { ver = Number(localStorage.getItem(KEY) || 0) || 0; } catch (e) { /* 忽略 */ }
+  if (ver >= BUILTIN_CMD_VERSION) return;
+  mergeBuiltinCmds();
+  try { localStorage.setItem(KEY, String(BUILTIN_CMD_VERSION)); } catch (e) { /* 忽略 */ }
+}
+
+// 手动恢复：只补回缺失的分组/命令，用户现有的编辑、备注、图标、顺序全部保留
+function restoreBuiltinCmds() {
+  const { gAdded, cAdded } = mergeBuiltinCmds();
+  renderCmds();
+  renderCmdBar();
+  stNotify(gAdded || cAdded
+    ? `已恢复内置命令：新增 ${gAdded} 个分组 / ${cAdded} 条命令（现有命令未改动）`
+    : "内置命令已齐全，无需恢复");
+}
+
 // 导出单个命令组：把组内命令（含图标/备注/间隔/自动执行）打包为 JSON 文件
 async function exportCmdGroup(g) {
   try {
@@ -2651,9 +2928,6 @@ function renderCmds() {
   box.innerHTML = "";
   const all = loadCmds();
   const groups = loadCmdGroups();
-  if (all.length === 0 && groups.length <= 1) {
-    box.innerHTML = `<div class="side-empty">暂无快捷命令<br/>点击下方「＋ 添加命令」</div>`;
-  }
   for (const g of groups) {
     const items = [];
     all.forEach((c, i) => { if ((c.group || "default") === g.id) items.push({ c, i }); });
@@ -2662,11 +2936,10 @@ function renderCmds() {
     head.innerHTML = `<span class="tree-toggle">${g.collapsed ? "[+]" : "[-]"}</span>` +
       `<span class="tree-icon">${g.collapsed ? "📁" : "📂"}</span>` +
       `<span class="grp-name" title="${esc(g.name)}">${esc(g.name)}</span>` +
-      `<span class="grp-count">${items.length}</span>` +
       `<span class="grp-ops"><span class="grp-run" title="批量执行：按顺序执行本组全部命令，每条执行后等待其配置的间隔">▶</span>` +
       `<span class="grp-edit" title="重命名分组">✎</span>` +
       (g.id === "default" ? "" : `<span class="grp-del" title="删除分组（命令移入默认）">×</span>`) +
-      `</span>`;
+      `<span class="grp-count">${items.length}</span>` + `</span>`;
     head.onclick = () => {
       g.collapsed = !g.collapsed;
       saveCmdGroups(loadCmdGroups().map((x) => (x.id === g.id ? { ...x, collapsed: g.collapsed } : x)));
@@ -2704,6 +2977,10 @@ function renderCmds() {
         ...(g.id === "default" ? [] : [{ label: "🗑 删除分组", fn: () => del.onclick(ev) }]),
       ]);
     };
+    bindSideDrag(head, "group", g.id, g.id, {
+      load: loadCmdGroups, save: saveCmdGroups, keyFn: (x) => x.id,
+      after: () => { renderCmds(); renderCmdBar(); },
+    });
     box.appendChild(head);
 
     if (!g.collapsed && items.length > 0) {
@@ -2776,10 +3053,18 @@ function renderCmds() {
           }
           showCtx(ev.clientX, ev.clientY, entries);
         };
+        bindSideDrag(item, "item", g.id, `cmd#${i}`, {
+          load: loadCmds, save: saveCmds, keyFn: (x, idx) => `cmd#${idx}`,
+          after: () => { renderCmds(); renderCmdBar(); },
+        });
         wrap.appendChild(item);
       }
       box.appendChild(wrap);
     }
+  }
+  // 空状态提示放在分组下方（目录之后），而不是挤在分组上方
+  if (all.length === 0 && groups.length <= 1) {
+    box.insertAdjacentHTML("beforeend", `<div class="side-empty">暂无快捷命令<br/>点击下方「＋ 添加命令」</div>`);
   }
 }
 
@@ -3410,12 +3695,12 @@ async function openDataDirDialog() {
       if (!dir) return;
       const mig = await uiDialog({
         title: "迁移旧数据",
-        message: "是否把当前数据复制到新目录？建议复制，否则新目录初始为空。",
-        okText: "复制旧数据", cancel: true,
+        message: "是否把当前数据复制到新目录？选择复制后，下次启动软件会自动删除旧默认目录中的数据（密码等凭据仍留在系统凭据管理器，不受影响）。不复制则新目录初始为空，旧数据保留。",
+        okText: "复制并清理旧数据", cancel: true,
       });
       if (mig) {
         const n = await invoke("data_dir_migrate", { toRoot: dir });
-        stNotify(`已复制 ${n} 个文件到新目录`);
+        stNotify(`已复制 ${n} 个文件到新目录，旧数据将在重启后清理`);
       }
       const res = await invoke("data_dir_set", { path: dir });
       stNotify(`数据目录已设为：${res}`);
@@ -3440,6 +3725,12 @@ async function openDataDirDialog() {
   };
 }
 $("mi-data-dir").onclick = () => openDataDirDialog();
+
+$("mi-restore-cmds").onclick = async () => {
+  if (!(await uiConfirm("恢复内置快捷命令",
+    "只补回缺失的内置分组和命令；你现有的编辑、备注、图标、分组调整都会保留。\n继续？", "恢复"))) return;
+  restoreBuiltinCmds();
+};
 
 // ---------------------------------------------------------------- 终端外观设置（背景色/字体颜色/字体/字号，localStorage 持久化）
 
@@ -3825,13 +4116,21 @@ const uiConfirm = (title, message, okText) => uiDialog({ title, message, cancel:
 // 纯告知类提示不再弹窗，直接写状态栏（减少用户点击，提示不丢失）
 const uiAlert = (title, message) => stNotify((title && title !== "提示" ? title + "：" : "") + message, false);
 
+const GITHUB_URL = "https://github.com/xinhaojie/SmartXterm";
 $("mi-about").onclick = async () => {
   const v = await invoke("app_version");
   uiDialog({
     title: "关于",
     okText: "关闭",
-    html: `<b>SmartXterm</b> v${v}<br/>SSH 终端与文件传输工具<br/>Rust + Tauri 2 · russh / russh-sftp<br/>作者:心情 xinhaojie@foxmail.com`,
+    html: `<b>SmartXterm</b> v${v}<br/>SSH 终端与文件传输工具<br/>Rust + Tauri 2 · russh / russh-sftp<br/>作者:心情 xinhaojie@foxmail.com` +
+      `<br/>项目地址：<a href="#" class="about-link" id="about-github">${GITHUB_URL}</a>` +
+      `<div class="about-hint">点击链接用系统浏览器打开 · 欢迎 Star 与反馈问题</div>`,
   });
+  const link = $("about-github");
+  if (link) link.onclick = (ev) => {
+    ev.preventDefault();
+    invoke("open_external_url", { url: GITHUB_URL }).catch((e) => stNotify(`打开链接失败：${e}`, true));
+  };
 };
 
 // 帮助 → 功能说明：快速上手指南
@@ -3863,7 +4162,7 @@ $("mi-guide").onclick = () => {
       sec("⑧ 工具菜单",
         "<b>网络/文件服务</b>：HTTP / FTP / TFTP 文件服务、TCP/UDP 调试助手、串口网络透传，可一键启停并显示运行状态。<b>协议调试</b>：Modbus RTU / TCP 主站请求与从站/服务器模拟（支持 01/02/03/04/05/06/0F/10 功能码、寄存器在线读写）、CRC 校验计算。<b>数据工具</b>：JSON/INI/XML/TOML 格式化、HEX 编辑器（支持整行编辑）、<b>浮点数 ↔ 十六进制</b>（float32/float64 双向转换，符号/指数/尾数分色）。<b>其他</b>：二维码/条码、IP 查询（留空查本机）、域名解析。") +
       sec("⑨ 数据目录（重装不丢）",
-        "「选项 → 数据目录」可把整个数据目录（含 WebView2 的 localStorage）放到其他盘符/目录，新目录下建立 com.xhj.smartxterm 子目录。切换时建议先「复制旧数据」，再选新目录并重启生效；重装系统后只要该目录保留，历史连接/快捷命令/主题/指纹等全部还在。<b>不设置时行为与原来完全相同</b>，仍用系统默认目录。「恢复默认目录」只取消设置，不删除已复制的数据。") +
+        "「选项 → 数据目录」可把整个数据目录（含 WebView2 的 localStorage）放到其他盘符/目录，新目录下建立 com.xhj.smartxterm 子目录。切换时建议先「复制旧数据」，再选新目录并重启生效；复制后下次启动会自动清理旧默认目录（没选复制则旧数据保留）。重装系统后只要该目录保留，历史连接/快捷命令/主题/指纹等全部还在。<b>不设置时行为与原来完全相同</b>，仍用系统默认目录。「恢复默认目录」只取消设置，不删除已复制的数据。") +
       sec("⑩ 状态条与安全",
         "底部状态条显示连接状态、SFTP 当前目录与传输结果，复制/粘贴及导入导出等轻量提示也在右侧显示、无需点确认；SSH 会话可看 CPU/内存/磁盘悬浮趋势图；状态项过多可按住鼠标左右拖动，位置在本次运行期间保持。首次连接会弹出<b>主机指纹确认</b>（SHA256），信任保存后每次连接自动校验，防止中间人攻击；指纹变更时明确告警。") +
       `</div>`,
@@ -3913,6 +4212,8 @@ syncPaneMenu();    // 视图菜单勾选标记
 refillPanes();     // 按已保存的窗格模式初始化窗格槽位（activateTab 内会 renderPanes）
 renderTabs();
 renderHistory();
+bindSftpHead();
+ensureBuiltinCmds();   // 首次启动/版本升级时补齐内置分组与命令
 renderCmds();
 renderCmdBar();
 activateTab("home");
@@ -3921,6 +4222,10 @@ try {
   const pending = sessionStorage.getItem("smartxterm_notify");
   if (pending) { sessionStorage.removeItem("smartxterm_notify"); stNotify(pending); }
 } catch (e) { /* 忽略 */ }
+// 启动时清理旧默认目录：仅当配置了新目录且上次确实复制过旧数据才执行
+invoke("data_dir_cleanup_default").then((n) => {
+  if (n > 0) stNotify(`已清理旧数据目录（${n} 项），配置已全部迁移到新目录`);
+}).catch(() => {});
 
 function restoreConnForm() {
   try {

@@ -19,7 +19,7 @@ mod hexedit;
 mod nettool;
 mod datadir;
 
-use datadir::{data_dir_clear, data_dir_get, data_dir_migrate, data_dir_set};
+use datadir::{data_dir_cleanup_default, data_dir_clear, data_dir_get, data_dir_migrate, data_dir_set};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -48,6 +48,40 @@ fn app_version() -> String {
 #[tauri::command]
 fn app_restart(app: AppHandle) {
     app.restart();
+}
+
+/// 用系统默认浏览器打开外部链接（关于弹窗里的项目地址）。
+/// 只允许 http/https，避免被当作本地命令执行。
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return Err("仅支持 http/https 链接".to_string());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", &url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("打开链接失败: {e}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&url)
+            .spawn()
+            .map_err(|e| format!("打开链接失败: {e}"))?;
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&url)
+            .spawn()
+            .map_err(|e| format!("打开链接失败: {e}"))?;
+    }
+    Ok(())
 }
 
 /// 读取系统剪贴板文本（走后端 arboard，绕过 WebView2 权限弹窗）
@@ -503,10 +537,12 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             app_version,
             app_restart,
+            open_external_url,
             data_dir_get,
             data_dir_set,
             data_dir_clear,
             data_dir_migrate,
+            data_dir_cleanup_default,
             clipboard_read,
             clipboard_write,
             pick_save_path,
