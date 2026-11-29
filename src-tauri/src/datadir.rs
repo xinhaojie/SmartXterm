@@ -58,36 +58,57 @@ pub fn data_dir_get(_app: AppHandle) -> Result<String, String> {
 }
 
 /// 设置数据根目录：校验可写、创建 com.xhj.smartxterm 子目录、写指针（原子写）。
+/// 普通权限写不了 exe 同目录的指针文件时（如装在 Program Files），才请求提权写一次。
 /// 注意：目录重定向在进程启动时生效，设置后需重启软件；旧目录数据不会被自动搬走。
 #[tauri::command]
-pub fn data_dir_set(_app: AppHandle, path: String) -> Result<String, String> {
-    let root = PathBuf::from(&path);
-    if !root.is_dir() {
-        return Err("所选路径不是有效目录".to_string());
-    }
-    let data = effective_data_dir(&root);
-    fs::create_dir_all(&data).map_err(|e| format!("创建数据目录失败: {e}"))?;
-    // 写测试：确认有写权限
-    let probe = data.join(".smartxterm-write-test");
-    fs::write(&probe, b"").map_err(|e| format!("目录不可写: {e}"))?;
-    let _ = fs::remove_file(&probe);
+pub async fn data_dir_set(_app: AppHandle, path: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let root = PathBuf::from(&path);
+        if !root.is_dir() {
+            return Err("所选路径不是有效目录".to_string());
+        }
+        let data = effective_data_dir(&root);
+        fs::create_dir_all(&data).map_err(|e| format!("创建数据目录失败: {e}"))?;
+        // 写测试：确认目标目录可写
+        let probe = data.join(".smartxterm-write-test");
+        fs::write(&probe, b"").map_err(|e| format!("目录不可写: {e}"))?;
+        let _ = fs::remove_file(&probe);
 
-    let ptr = ptr_path()?;
-    let tmp = ptr.with_extension("tmp");
-    fs::write(&tmp, root.to_string_lossy().as_bytes())
-        .map_err(|e| format!("保存数据目录配置失败（程序目录可能无写权限）: {e}"))?;
-    fs::rename(&tmp, &ptr).map_err(|e| format!("写入指针文件失败: {e}"))?;
-    Ok(data.to_string_lossy().to_string())
+        let ptr = ptr_path()?;
+        let content = root.to_string_lossy().to_string();
+        if let Err(e) = crate::elevate::write_ptr(&ptr, content.as_bytes()) {
+            // 程序目录无写权限时才弹 UAC，让提权子进程写这个指针文件
+            let op = format!("write-ptr|{}|{}", ptr.display(), content);
+            match crate::elevate::run_elevated(&op) {
+                Ok(true) => {}
+                Ok(false) => return Err(format!("保存数据目录配置失败（程序目录无写权限，且未完成提权）: {e}")),
+                Err(e2) => return Err(format!("请求管理员权限失败: {e2}")),
+            }
+        }
+        Ok(data.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
 }
 
 /// 清除数据目录设置（下次启动回到系统默认的 com.xhj.smartxterm）
+/// 程序目录无写权限时才请求提权删除指针文件。
 #[tauri::command]
-pub fn data_dir_clear(_app: AppHandle) -> Result<(), String> {
-    let p = ptr_path()?;
-    if p.exists() {
-        fs::remove_file(&p).map_err(|e| format!("清除数据目录配置失败: {e}"))?;
-    }
-    Ok(())
+pub async fn data_dir_clear(_app: AppHandle) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let p = ptr_path()?;
+        if let Err(e) = crate::elevate::clear_ptr(&p) {
+            let op = format!("clear-ptr|{}", p.display());
+            match crate::elevate::run_elevated(&op) {
+                Ok(true) => {}
+                Ok(false) => return Err(format!("清除数据目录配置失败（程序目录无写权限，且未完成提权）: {e}")),
+                Err(e2) => return Err(format!("请求管理员权限失败: {e2}")),
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
 }
 
 /// 把旧数据目录（系统默认的 com.xhj.smartxterm）复制到新的数据目录，

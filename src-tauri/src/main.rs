@@ -18,10 +18,10 @@ mod datafmt;
 mod hexedit;
 mod nettool;
 mod datadir;
+mod elevate;
 
 use datadir::{data_dir_cleanup_default, data_dir_clear, data_dir_get, data_dir_migrate, data_dir_set};
 use serde::Deserialize;
-use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 // 工具扩展命令（加密/数据格式/HEX/网络工具）
@@ -417,67 +417,6 @@ fn sftp_transfer_cancel(id: u32) {
     sftp::transfer_cancel(id);
 }
 
-// ---------------------------------------------------------------- WebView2Loader.dll 自动迁移
-// （沿用串口工具版本：exe 同目录的 dll 迁移到 System32 后单文件化运行）
-
-/// 若 exe 同目录存在 WebView2Loader.dll，将其复制到 C:\Windows\System32，
-/// 成功后清理本地文件：被本进程占用（内存映射中）无法直接删除时，改名 .old
-/// 并启动一个隐藏进程，等本进程退出后自动删除——一次启动完成全部迁移。
-/// 无管理员权限时复制失败，本地 dll 保留、程序照常运行。
-fn relocate_webview2_loader() {
-    let sys = Path::new(r"C:\Windows\System32\WebView2Loader.dll");
-    let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(std::path::Path::to_path_buf)) else {
-        return;
-    };
-    let local: PathBuf = dir.join("WebView2Loader.dll");
-    let bak: PathBuf = dir.join("WebView2Loader.dll.old");
-    let local_meta = std::fs::metadata(&local).ok();
-    let sys_meta = std::fs::metadata(sys).ok();
-
-    match (local_meta, sys_meta) {
-        (None, Some(_)) => {
-            let _ = std::fs::remove_file(&bak);
-        }
-        (Some(lm), Some(sm)) if lm.len() == sm.len() => {
-            cleanup_local_dll(&local, &bak);
-        }
-        (Some(lm), sm) if sm.is_none() || sm.as_ref().unwrap().len() != lm.len() => {
-            if std::fs::copy(&local, sys).is_ok() {
-                cleanup_local_dll(&local, &bak);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn cleanup_local_dll(local: &Path, bak: &Path) {
-    if std::fs::remove_file(local).is_ok() {
-        return;
-    }
-    let _ = std::fs::remove_file(bak);
-    if std::fs::rename(local, bak).is_ok() {
-        spawn_delayed_delete(bak);
-    }
-}
-
-fn spawn_delayed_delete(target: &Path) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    let pid = std::process::id();
-    let script = format!(
-        "$p=Get-Process -Id {pid} -ErrorAction SilentlyContinue; \
-         while($p){{ Start-Sleep -Milliseconds 500; \
-           $p=Get-Process -Id {pid} -ErrorAction SilentlyContinue }}; \
-         Remove-Item -Force -LiteralPath '{}' -ErrorAction SilentlyContinue",
-        target.display()
-    );
-    let _ = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
-}
-
 // ---------------------------------------------------------------- 状态监视命令
 
 /// 启动会话状态监视（终端下方状态条，每秒刷新）
@@ -495,7 +434,14 @@ fn sysmon_stop(state: State<ssh::SshState>, id: u32) {
 // ---------------------------------------------------------------- 入口
 
 fn main() {
-    relocate_webview2_loader();
+    // 提权子进程入口：执行单个系统级操作后立即退出，不走正常启动流程
+    if let Some(op) = elevate::elevated_op_arg() {
+        std::process::exit(elevate::handle_elevated_op(&op));
+    }
+    // 按需提权：仅首次需要迁移 dll 时弹一次 UAC；拒绝则用本地 dll 继续运行
+    if elevate::needs_dll_migrate() {
+        let _ = elevate::run_elevated("migrate-dll");
+    }
     // 数据目录重定向：若用户设置了自定义数据根目录，把整个 com.xhj.smartxterm
     // （含 WebView2 localStorage）指过去，必须发生在 generate_context 之后、Builder 之前
     let mut context = tauri::generate_context!();
