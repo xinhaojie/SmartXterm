@@ -1538,7 +1538,7 @@ function bindSideDrag(el, type, gid, key, opts) {
     opts.after();
   });
   // 行内图标按钮不参与拖动
-  el.querySelectorAll(".grp-run,.grp-edit,.grp-del").forEach((x) => {
+  el.querySelectorAll(".grp-run,.grp-edit,.grp-del,.cmd-edit,.side-x").forEach((x) => {
     x.draggable = false;
     x.addEventListener("dragstart", (ev) => ev.preventDefault());
   });
@@ -2922,6 +2922,53 @@ function renderCmdBar() {
   }
 }
 
+// 编辑单条快捷命令：备注 / 图标 / 间隔 / 自动执行 / 分组统一在一个弹窗里修改
+// 复用添加命令的 uiPickCmdDialog，字段含义与添加时完全一致
+async function editCmd(i) {
+  const c = loadCmds()[i];
+  if (!c) return;
+  const r = await uiPickCmdDialog({
+    title: "编辑快捷命令",
+    message: "修改命令内容与选项：",
+    value: c.cmd || "",
+    input2value: c.remark || "",
+    numValue: c.interval != null ? c.interval : 1000,
+    checked: c.auto !== false,
+    icon: c.icon || "",
+    groups: loadCmdGroups(),
+    groupValue: c.group || "default",
+  });
+  if (r === null || !r.text) return;
+  const l = loadCmds();
+  if (!l[i]) return;
+  l[i] = {
+    ...l[i],
+    cmd: r.text,
+    remark: r.text2 || "",
+    interval: Number.isFinite(r.num) && r.num >= 0 ? Math.round(r.num) : 1000,
+    auto: r.checked !== false,
+    icon: r.icon || "",
+    group: r.group || "default",
+  };
+  saveCmds(l);
+  renderCmds();
+  renderCmdBar();
+  stNotify(`已更新「${cmdLabel(l[i])}」`);
+}
+
+// 删除单条快捷命令：行内 × 与右键菜单共用
+async function deleteCmd(i) {
+  const c = loadCmds()[i];
+  if (!c) return;
+  if (!(await uiConfirm("删除命令", `确认删除「${cmdLabel(c)}」？`, "删除"))) return;
+  const l = loadCmds();
+  if (!l[i]) return;
+  l.splice(i, 1);
+  saveCmds(l);
+  renderCmds();
+  renderCmdBar();
+}
+
 // 左侧快捷命令页（分组树形，与历史连接同款交互）
 function renderCmds() {
   const box = $("cmd-list");
@@ -2996,62 +3043,25 @@ function renderCmds() {
             <span class="cmd-icon" title="命令图标（右键可更换）">${esc(cmdIcon(c))}</span>
             <span class="cmd-name">${esc(cmdLabel(c))}</span>
             ${c.auto === false ? '<span class="cmd-tag" title="手动执行：仅输入不回车">手动</span>' : ""}
+            <span class="cmd-edit" title="编辑命令">✎</span>
             <span class="side-x" title="删除">×</span>
           </div>`;
         item.onclick = () => runCmd(c);
-        item.querySelector(".side-x").onclick = async (ev) => {
+        item.querySelector(".cmd-edit").onclick = (ev) => {
           ev.stopPropagation();
-          if (!(await uiConfirm("删除命令", `确认删除「${cmdLabel(c)}」？`, "删除"))) return;
-          const l = loadCmds();
-          l.splice(i, 1);
-          saveCmds(l);
-          renderCmds();
-          renderCmdBar();
+          editCmd(i);
+        };
+        item.querySelector(".side-x").onclick = (ev) => {
+          ev.stopPropagation();
+          deleteCmd(i);
         };
         item.oncontextmenu = (ev) => {
           ev.preventDefault();
           ev.stopPropagation();
-          const gs = loadCmdGroups();
-          const cur = c.group || "default";
-          const entries = [
-            { label: "🎨 更换图标", fn: async () => {
-                const picked = await uiPickIcon(c.icon || "");
-                if (picked === null) return;
-                const l = loadCmds();
-                if (l[i]) { l[i].icon = picked; saveCmds(l); renderCmds(); renderCmdBar(); }
-              } },
-            { label: "✎ 编辑备注", fn: async () => {
-                const r = await uiPrompt("编辑备注", c.remark || "", `命令：${c.cmd}\n终端下方显示备注，留空则显示命令本身`);
-                if (r === null) return;
-                const l = loadCmds();
-                if (l[i]) { l[i].remark = r; saveCmds(l); renderCmds(); renderCmdBar(); }
-              } },
-            { label: "⏱ 执行间隔(ms)", fn: async () => {
-                const r = await uiPrompt("执行间隔(ms)", String(c.interval != null ? c.interval : 1000),
-                  `命令：${cmdLabel(c)}\n批量执行时本条执行后等待的时间（毫秒），单条点击执行时忽略`);
-                if (r === null) return;
-                const n = Number(r.trim());
-                if (!Number.isFinite(n) || n < 0) { stNotify("间隔无效：请输入不小于 0 的数字", true); return; }
-                const l = loadCmds();
-                if (l[i]) { l[i].interval = Math.round(n); saveCmds(l); renderCmds(); renderCmdBar(); }
-              } },
-            { label: (c.auto !== false ? "✓" : "✗") + " 自动执行（回车）", fn: () => {
-                const l = loadCmds();
-                if (l[i]) { l[i].auto = c.auto === false; saveCmds(l); renderCmds(); renderCmdBar(); }
-              } },
-            { label: "移动到分组", sep: true },
-          ];
-          for (const g2 of gs) {
-            entries.push({
-              label: g2.name,
-              cls: g2.id === cur ? "ctx-on" : "ctx-sub",
-              fn: g2.id === cur ? null : () => {
-                const l = loadCmds();
-                if (l[i]) { l[i].group = g2.id; saveCmds(l); renderCmds(); renderCmdBar(); }
-              },
-            });
-          }
-          showCtx(ev.clientX, ev.clientY, entries);
+          showCtx(ev.clientX, ev.clientY, [
+            { label: "✎ 编辑命令", fn: () => editCmd(i) },
+            { label: "✕ 删除命令", sep: true, fn: () => deleteCmd(i) },
+          ]);
         };
         bindSideDrag(item, "item", g.id, `cmd#${i}`, {
           load: loadCmds, save: saveCmds, keyFn: (x, idx) => `cmd#${idx}`,
@@ -3605,6 +3615,16 @@ document.addEventListener("click", () => {
   document.querySelectorAll(".menu-drop").forEach((d) => (d.hidden = true));
 });
 
+// 菜单栏时钟：本地系统时间，每秒刷新（年月日 时分秒）
+function updateClock() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, "0");
+  const el = document.getElementById("clock-text");
+  if (el) el.textContent = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+updateClock();
+setInterval(updateClock, 1000);
+
 // 暗黑模式：菜单栏最右端独立切换（点击在亮/暗之间切换，按钮文案反映当前主题）
 function syncThemeMenu() {
   const dark = document.body.classList.contains("dark");
@@ -4154,7 +4174,7 @@ $("mi-guide").onclick = () => {
       sec("④ SFTP 文件管理",
         "左侧「SFTP」页浏览远程目录：<b>双击目录进入</b>、双击文件下载、路径栏回车跳转。把本地文件或文件夹<b>拖入终端窗口</b>即上传到当前目录（用屏幕外桥接窗口接收系统拖放，标签拖动不受影响）；暂不支持从 SFTP 反向拖出。<b>传目录</b>可递归上下传，传输中可点状态栏「取消」。进度与结果显示在<b>状态栏右侧独立结果区</b>，失败时红色、超时自动消失。勾选「自动切换」后终端里 cd 会带动 SFTP 同步切目录。") +
       sec("⑤ 快捷命令",
-        "左侧「快捷命令」页可分组管理常用命令，<b>点击即发送</b>到当前终端执行；可设置自动执行与循环间隔。终端下方命令条悬停可在指针上方看完整命令，按住鼠标左右拖动滚动，位置在本次运行期间保持。支持整组或全部命令导入/导出 JSON，右键可更换图标。") +
+        "左侧「快捷命令」页可分组管理常用命令，<b>点击即发送</b>到当前终端执行；可设置自动执行与循环间隔。终端下方命令条悬停可在指针上方看完整命令，按住鼠标左右拖动滚动，位置在本次运行期间保持。每条命令右侧有 ✎ 编辑和 × 删除图标，右键菜单也同样是「编辑命令 / 删除命令」；编辑弹窗统一修改备注、图标、执行间隔、自动执行与所属分组。支持整组或全部命令导入/导出 JSON。") +
       sec("⑥ 多窗格（同步输入）",
         "「视图」菜单切换单/双/四窗格：子窗格右上角 ✕ 关闭该会话，其余会话自动前移压实，腾出的窗格显示首页。开启「同步输入」后，焦点终端敲入的命令同时广播到其他窗格的会话执行。") +
       sec("⑦ 侧边栏与弹窗",
