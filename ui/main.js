@@ -295,7 +295,7 @@ listen("ssh-info", (e) => {
   }
   if (p.level === "error" && p.id != null) {
     const s = sessions.get(p.id);
-    if (s) s.closed = true;
+    if (s) { s.closed = true; showReconnectHint(s); }
     renderTabs();
     renderPanes();   // 多窗格模式：更新窗格标题（已断开标记）
   }
@@ -304,7 +304,7 @@ listen("ssh-info", (e) => {
 
 listen("ssh-closed", (e) => {
   const s = sessions.get(e.payload.id);
-  if (s) s.closed = true;
+  if (s) { s.closed = true; showReconnectHint(s); }
   invoke("sysmon_stop", { id: e.payload.id }).catch(() => {});
   if (e.payload.id === activeId) $("sysbar").hidden = true;
   renderTabs();
@@ -669,6 +669,7 @@ function ensureTerm(s) {
   });
   // 用户输入统一入口：xterm 把按键/粘贴/IME 文本转成标准终端序列后回调
   t.onData((data) => {
+    if (s.closed && s.connParams) { closedKeyHandler(s, data); return; }   // 已断开的 SSH 会话：R 重连 / 其他键关闭
     if (data === "\r") detectCdFollow(s);   // 回车：先解析 cd 跟随（不向 shell 注入命令）
     sendInput(data);
   });
@@ -1079,6 +1080,7 @@ async function createSession(params) {
     id,
     desc,
     welcome: `=== 已连接 ${desc} (会话 #${id}) ===\n`,
+    connParams: { ...params },   // 断开后按 R 重连时复用的连接参数
     logChunks: [],
     logLen: 0,
     dec: new TextDecoder("utf-8", { fatal: false }),
@@ -1200,6 +1202,90 @@ function closeSession(id) {
     renderTabs();
     if (paneMode > 1) renderPanes();   // 关的不是焦点窗格也要重绘，否则已关会话仍占着窗格
   }
+}
+
+// ---------------------------------------------------------------- 断开重连
+// SSH 会话断开后在终端内提示：按 R 重连（保留历史输出），按其他键关闭当前终端。
+// 重连复用原连接参数新建后端连接，前端会话对象（xterm 历史、日志、关键词状态）
+// 原样保留，仅替换会话 id，并维持标签/窗格顺序不变。
+
+// 断开提示只写一次（后端 error 信息与 closed 事件可能先后到达）
+function showReconnectHint(s) {
+  if (!s || s.local || s.serial || !s.connParams || s.reconnHinted) return;
+  s.reconnHinted = true;
+  ensureTerm(s).write(kwPlain(s, "\n\n═══════ 会话已断开 ═══════\n  按 R  重新连接（保留历史输出）\n  按其他键  关闭当前终端\n═══════════════════════════\n\n"));
+}
+
+function closedKeyHandler(s, data) {
+  if (s.reconnecting) return;                                  // 重连进行中：忽略输入
+  if (data === "r" || data === "R") reconnectSession(s).catch(() => {});
+  else closeSession(s.id);                                     // 其他任意键：关闭当前终端
+}
+
+async function reconnectSession(s) {
+  if (!s || !s.connParams || s.reconnecting) return;
+  s.reconnecting = true;
+  const t = ensureTerm(s);
+  const p = { ...s.connParams };
+  t.write(kwPlain(s, `[正在重连 ${p.username}@${p.host}:${p.port} …]\n`));
+  // 指纹已信任时 ensureHostTrust 直接返回，不弹窗；失败返回 { err } 供后续处理
+  const tryConnect = async () => {
+    const fp = await ensureHostTrust(p.host, p.port);
+    if (!fp) return { cancel: true };
+    p.expectedFp = fp;
+    try { return { id: await invoke("ssh_connect", { params: p }) }; }
+    catch (e) { return { err: String(e) }; }
+  };
+  let r = await tryConnect();
+  if (r.err && r.err.includes("主机指纹校验失败")) {
+    // 指纹变更：告警并允许用户确认更新后重试一次（与首页连接流程一致）
+    const fps = r.err.match(/SHA256:[A-Za-z0-9+/=]{20,}/g) || [];
+    const newFp = fps[fps.length - 1];
+    const upd = await uiConfirm("主机指纹变更警告",
+      `该服务器的主机指纹与已保存的不一致！\n\n已保存：${fps[0] || "?"}\n当前实际：${newFp || "?"}\n\n可能存在中间人攻击，或服务器主机密钥已更换（如重装系统）。\n若确认是服务器变更，可更新指纹并重连。`, "更新指纹并重连");
+    if (upd && newFp) {
+      const kh = knownHosts();
+      kh[`${p.host}:${p.port}`] = newFp;
+      saveKnownHosts(kh);
+      r = await tryConnect();
+    }
+  }
+  if (!r.id) {
+    s.reconnecting = false;
+    t.write(kwPlain(s, r.cancel ? "[已取消重连] 按 R 重试，按其他键关闭终端\n"
+                                : `[重连失败] ${r.err}\n按 R 重试，按其他键关闭终端\n`));
+    return;
+  }
+  // 成功：替换 id 并重建 Map 保持插入顺序（标签顺序不变）
+  const oldId = s.id;
+  const ordered = [...sessions.entries()].map(([k, v]) => [k === oldId ? r.id : k, v]);
+  sessions.clear();
+  for (const [k, v] of ordered) sessions.set(k, v);
+  s.id = r.id;
+  s.closed = false;
+  s.reconnecting = false;
+  s.reconnHinted = false;
+  if (activeId === oldId) activeId = r.id;
+  for (let i = 0; i < paneSlots.length; i++) if (paneSlots[i] === oldId) paneSlots[i] = r.id;
+  // SFTP / 状态监视复位（旧连接的状态已失效）
+  s.curPath = "/";
+  s.entries = [];
+  s.selEntry = null;
+  s.sftpLoaded = false;
+  s.sysParsed = null;
+  s.sysPrev = null;
+  s.sentCols = null;   // 后端新连接 PTY 从 120x32 起：清空已上报尺寸，强制重新同步实际行列数
+  s.sentRows = null;
+  t.write(kwPlain(s, `[已重连 ${s.desc} (会话 #${r.id})]\n`));
+  saveHistory(p);
+  renderTabs();
+  renderHistory();
+  loadSftpHome(s);
+  if (sysmonPrefOn()) invoke("sysmon_start", { id: r.id }).catch(() => {});
+  renderPanes();
+  if (activeId === r.id) renderSysbar(s);   // 立即恢复状态条（不等下一秒监视数据）
+  if (activeId === r.id) setTimeout(() => { fitTerm(s); if (s.term.focus) s.term.focus(); }, 50);
+  showStatus();
 }
 
 // ---------------------------------------------------------------- 连接表单 / 首页
