@@ -90,8 +90,21 @@ const sessions = new Map();
 let activeId = "home";          // "home" 或数字会话 id
 let busyUploading = false;
 
-// 保存日志用的原始输出缓冲：超 2MB 截到 1MB（渲染内存由 xterm scrollback 上限控制）
+// 保存日志用的原始输出缓冲：分块数组存，避免 logText += 的 O(n²) 字符串复制。
+// 超 2MB 从头部丢块到 1MB 左右（渲染内存由 xterm scrollback 上限控制）。
 const LOG_TXT_MAX = 2_000_000, LOG_TXT_KEEP = 1_000_000;
+function logAppend(s, text) {
+  if (!s.logChunks) s.logChunks = [];
+  s.logChunks.push(text);
+  const len = (s.logLen || 0) + text.length;
+  s.logLen = len;
+  if (len > LOG_TXT_MAX) {
+    while (s.logChunks.length > 1 && s.logLen > LOG_TXT_KEEP) {
+      s.logLen -= s.logChunks.shift().length;
+    }
+  }
+}
+function logTextOf(s) { return s.logChunks ? s.logChunks.join("") : ""; }
 
 // ---------------------------------------------------------------- 通用工具
 
@@ -270,8 +283,7 @@ listen("ssh-data", (e) => {
   if (!s) return;
   const text = s.dec.decode(b64ToBytes(e.payload.data), { stream: true });
   ensureTerm(s).write(kwFilter(s, text));   // xterm 内部带缓冲与渲染调度，数据洪流也不阻塞 UI
-  s.logText += stripAnsi(text);
-  if (s.logText.length > LOG_TXT_MAX) s.logText = s.logText.slice(-LOG_TXT_KEEP);
+  logAppend(s, stripAnsi(text));
 });
 
 listen("ssh-info", (e) => {
@@ -1067,7 +1079,8 @@ async function createSession(params) {
     id,
     desc,
     welcome: `=== 已连接 ${desc} (会话 #${id}) ===\n`,
-    logText: "",
+    logChunks: [],
+    logLen: 0,
     dec: new TextDecoder("utf-8", { fatal: false }),
     curPath: "/",
     entries: [],
@@ -1104,7 +1117,8 @@ async function createLocalSession(kind) {
     desc: name,
     local: true, // 本地会话：无 SFTP / 状态监视 / cd 跟随
     welcome: `=== 本地 ${name} (会话 #${id}) ===\n`,
-    logText: "",
+    logChunks: [],
+    logLen: 0,
     dec: new TextDecoder("utf-8", { fatal: false }),
     curPath: "/",
     entries: [],
@@ -1138,7 +1152,8 @@ async function createSerialSession(p) {
     desc,
     serial: true, // 串口会话：无 SFTP / 状态监视 / cd 跟随 / 自动刷新
     welcome: `=== 串口 ${p.com}@${p.baud} ${p.dataBits}${p.parity === "odd" ? "O" : p.parity === "even" ? "E" : "N"}${p.stopBits} (会话 #${id}) ===\n`,
-    logText: "",
+    logChunks: [],
+    logLen: 0,
     dec: new TextDecoder("utf-8", { fatal: false }),
     curPath: "/",
     entries: [],
@@ -1828,7 +1843,7 @@ $("btn-savelog").onclick = async () => {
   });
   if (!path) return;
   try {
-    await invoke("save_text_file", { path, content: s.logText || "" });
+    await invoke("save_text_file", { path, content: logTextOf(s) });
     appendTerm(`\n[日志已保存] ${path}\n`);
   } catch (e) {
     uiAlert("保存失败", String(e));
@@ -3617,6 +3632,9 @@ document.addEventListener("click", () => {
 
 // 菜单栏时钟：本地系统时间，每秒刷新（年月日 时分秒）
 function updateClock() {
+  // 弹窗遮住了菜单栏，期间跳过 DOM 写入，避免打字时每秒一次无谓重绘
+  const mask = document.getElementById("modal-mask");
+  if (mask && !mask.hidden) return;
   const d = new Date();
   const p = (n) => String(n).padStart(2, "0");
   const el = document.getElementById("clock-text");
@@ -4038,6 +4056,7 @@ function uiDialog(opts) {
       saveToolSize(body.dataset.sticky, mbox);
       mask.hidden = true;
       mask.onclick = null;
+      if (typeof updateClock === "function") updateClock();
       resolve(val);
     };
     ok.onclick = () => {

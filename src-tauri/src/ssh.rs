@@ -49,6 +49,15 @@ pub fn emit_data(app: &AppHandle, id: u32, bytes: &[u8]) {
     let _ = app.emit("ssh-data", DataEvent { id, time: now_stamp(), data: B64.encode(bytes) });
 }
 
+/// 把攒下的输出合并成一次事件发出。
+/// 高频日志逐包 emit 会造成每秒上千次 IPC，前端主线程被事件淹没（关会话也缓不过来）。
+fn flush_pending(app: &AppHandle, id: u32, pending: &mut Vec<u8>) {
+    if !pending.is_empty() {
+        emit_data(app, id, pending);
+        pending.clear();
+    }
+}
+
 // ---------------------------------------------------------------- 客户端 Handler
 
 /// SSH 客户端握手 Handler：负责服务器主机指纹校验（防中间人攻击）
@@ -231,8 +240,16 @@ async fn io_loop(
     mut input_rx: mpsc::Receiver<Vec<u8>>,
     mut resize_rx: mpsc::Receiver<(u16, u16)>,
 ) {
+    // 输出批量合并：攒 16ms 或 32KB 再发一次，事件数降一个数量级，肉眼无延迟。
+    const FLUSH_MS: u64 = 16;
+    const FLUSH_BYTES: usize = 32 * 1024;
+    let mut pending: Vec<u8> = Vec::with_capacity(FLUSH_BYTES);
+    let mut ticker = tokio::time::interval(Duration::from_millis(FLUSH_MS));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
     loop {
         tokio::select! {
+            _ = ticker.tick() => flush_pending(&app, id, &mut pending),
             r = input_rx.recv() => {
                 match r {
                     Some(data) => {
@@ -252,10 +269,21 @@ async fn io_loop(
             }
             msg = channel.wait() => {
                 match msg {
-                    Some(ChannelMsg::Data { ref data }) => emit_data(&app, id, data),
-                    Some(ChannelMsg::ExtendedData { ref data, .. }) => emit_data(&app, id, data),
+                    Some(ChannelMsg::Data { ref data }) => {
+                        if !closed.load(Ordering::Relaxed) {
+                            pending.extend_from_slice(data);
+                            if pending.len() >= FLUSH_BYTES { flush_pending(&app, id, &mut pending); }
+                        }
+                    }
+                    Some(ChannelMsg::ExtendedData { ref data, .. }) => {
+                        if !closed.load(Ordering::Relaxed) {
+                            pending.extend_from_slice(data);
+                            if pending.len() >= FLUSH_BYTES { flush_pending(&app, id, &mut pending); }
+                        }
+                    }
                     Some(ChannelMsg::ExitStatus { .. }) => {}
                     Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
+                        flush_pending(&app, id, &mut pending);
                         emit_info(&app, Some(id), "error", "服务器已断开连接".into());
                         break;
                     }
