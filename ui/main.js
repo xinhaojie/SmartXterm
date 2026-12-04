@@ -273,9 +273,12 @@ function kwFilter(s, text) {
   return out;
 }
 
-// 无转义序列的纯文本写入（信息行等）：跟随关键词高亮偏好与备用屏状态
+// 无转义序列的纯文本写入（信息行等）：跟随关键词高亮偏好与备用屏状态。
+// 统一把 \n 归一化为 \r\n：终端 convertEol=false 时 LF 只下移不回列，
+// 光标停在提示符列时纯 \n 会让文本从上一行末尾列接着写（看起来像"居中"错位）
 function kwPlain(s, text) {
-  return (!kwPrefOn || (s.kw && s.kw.alt)) ? text : kwColorize(text);
+  const out = (!kwPrefOn || (s.kw && s.kw.alt)) ? text : kwColorize(text);
+  return out.replace(/\r?\n/g, "\r\n");
 }
 
 listen("ssh-data", (e) => {
@@ -1210,10 +1213,12 @@ function closeSession(id) {
 // 原样保留，仅替换会话 id，并维持标签/窗格顺序不变。
 
 // 断开提示只写一次（后端 error 信息与 closed 事件可能先后到达）
+// 注意：不要用 ═ ─ 等制表线做视觉对齐——等宽字体里全角中文与制表符宽度不一致，
+// 终端稍窄就换行错位；纯文本短行任何宽度下都正常
 function showReconnectHint(s) {
   if (!s || s.local || s.serial || !s.connParams || s.reconnHinted) return;
   s.reconnHinted = true;
-  ensureTerm(s).write(kwPlain(s, "\n\n═══════ 会话已断开 ═══════\n  按 R  重新连接（保留历史输出）\n  按其他键  关闭当前终端\n═══════════════════════════\n\n"));
+  ensureTerm(s).write(kwPlain(s, "\n[会话已断开]\n按 R 重新连接（保留历史输出），按其他键关闭当前终端\n\n"));
 }
 
 function closedKeyHandler(s, data) {
