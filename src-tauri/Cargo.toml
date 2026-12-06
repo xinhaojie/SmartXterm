@@ -1,6 +1,6 @@
 [package]
 name = "SmartXterm"
-version = "2.2.5"
+version = "2.2.6"
 edition = "2021"
 
 [build-dependencies]
@@ -22,8 +22,6 @@ arboard = "3"
 # 串口控制台（调试 Linux 系统控制台）
 serialport = "4"
 # 本地终端（PowerShell/WSL）：ConPTY API（0.52 已在依赖树，HANDLE = isize）
-# 密码/私钥口令安全存储：Windows 凭据管理器 / macOS 钥匙串 / Linux Secret Service
-keyring = "3"
 # 工具集：局域网文件服务（HTTP/FTP/TFTP）
 axum = { version = "0.8", features = ["multipart"] }
 tower-http = { version = "0.6", features = ["fs"] }
@@ -49,7 +47,11 @@ configparser = "1"
 quick-xml = "0.37"
 barcoders = "2"
 ureq = { version = "2", default-features = false, features = ["tls"] }
+# 密码/私钥口令安全存储：keyring 3 没有默认 backend feature，不显式启用会退回
+# 进程内 mock store（写入只存在内存，程序一重启就丢，表现为"密码没保存"）。
+# Windows 必须启用 windows-native 才会真正写入系统凭据管理器（Credential Manager）。
 [target.'cfg(windows)'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
 windows-sys = { version = "0.52", features = [
     "Win32_Foundation",
     "Win32_Security",

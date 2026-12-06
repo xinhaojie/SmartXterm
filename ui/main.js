@@ -626,6 +626,72 @@ const termRO = typeof ResizeObserver === "function"
   ? new ResizeObserver((ents) => { for (const en of ents) { const s = en.target.__sess; if (s) fitTerm(s); } })
   : null;
 
+// 终端显示宽度：ANSI 序列不算列，CJK/全角算 2 列，其余算 1 列（与 xterm.js 网格一致）。
+// 画方框必须按"显示宽度"补齐，不能按字符数——否则含中文的行右边框会错位。
+function termWidth(str) {
+  const plain = String(str).replace(/\x1b\[[0-9;]*m/g, "");
+  let w = 0;
+  for (const ch of plain) {
+    const cp = ch.codePointAt(0);
+    const full =
+      cp === 0x2329 || cp === 0x232a ||
+      (cp >= 0x1100 && cp <= 0x115f) ||
+      (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f) ||
+      (cp >= 0xac00 && cp <= 0xd7a3) ||
+      (cp >= 0xf900 && cp <= 0xfaff) ||
+      (cp >= 0xfe10 && cp <= 0xfe19) ||
+      (cp >= 0xfe30 && cp <= 0xfe6f) ||
+      (cp >= 0xff00 && cp <= 0xff60) ||
+      (cp >= 0xffe0 && cp <= 0xffe6) ||
+      (cp >= 0x20000 && cp <= 0x3fffd);
+    w += full ? 2 : 1;
+  }
+  return w;
+}
+
+// 软件版本号：初始化时由后端 app_version 覆盖为准确值；默认值仅用于后端尚未返回的极早时刻
+let APP_VERSION = "2.2.6";
+
+// SmartXterm 欢迎框（MobaXterm 风格）：ASCII 方框 + 居中标题 + 缩进条目 + 绿色标记 + 蓝色链接。
+// 尺寸：框总宽 72 列，终端里左右各留 4 列（4 + 72 + 4 = 80，与终端最小 80 列一一对应）。
+// 两个坑：① 中文是全角 2 列，右边框必须按 termWidth 补齐；② \n 不回列，统一用 \r\n。
+// 刻意只用 ASCII 符号与标准中文标点，避开 □ ✓ · ═ 这类宽度有歧义的字符。
+function welcomeBanner(head) {
+  const C = { g: "\x1b[32m", c: "\x1b[36m", y: "\x1b[33m", m: "\x1b[35m", b: "\x1b[34m", d: "\x1b[90m", z: "\x1b[0m" };
+  const OUTER = 4;   // 框在终端里左右各留 4 列
+  const W = 70;      // 框内内容宽度（框总宽 72 = 70 + 2 条边框）
+  const PAD = 2;     // 框内文字离边框 2 列
+  const pre = " ".repeat(OUTER);
+  const bar = pre + C.d + "+" + "-".repeat(W) + "+" + C.z;
+  const row = (text) => pre + C.d + "|" + C.z + " ".repeat(PAD) + text +
+    " ".repeat(Math.max(0, W - PAD * 2 - termWidth(text))) + " ".repeat(PAD) + C.d + "|" + C.z;
+  const center = (text) => row(" ".repeat(Math.max(0, Math.floor((W - PAD * 2 - termWidth(text)) / 2))) + text);
+  // 会话名过长时按显示宽度截断，保证右边框仍对齐
+  const ellipsize = (s, max) => {
+    if (termWidth(s) <= max) return s;
+    let out = "", w = 0;
+    for (const ch of s) { const cw = termWidth(ch); if (w + cw > max - 1) break; out += ch; w += cw; }
+    return out + "…";
+  };
+  return ["", bar,
+    center(C.c + "SmartXterm - SSH / SFTP 终端连接工具" + C.z),
+    center(C.y + "(免费开源，让远程连接更简单)" + C.z),
+    row(""),
+    row(C.m + "  > " + C.z + "当前会话：" + ellipsize(head, 44)),
+    row(C.g + "      * " + C.z + "SSH 连接已建立"),
+    row(C.g + "      * " + C.z + "SFTP 文件传输就绪"),
+    row(""),
+    row(C.m + "  > " + C.z + "关于 SmartXterm"),
+    row("      版本：v" + (APP_VERSION || "?")),
+    row("      作者：心情"),
+    row("      许可：免费开源，欢迎大家使用"),
+    row(""),
+    row(C.m + "  > " + C.z + "问题反馈 / 获取帮助"),
+    row("      " + C.b + "https://github.com/xinhaojie/SmartXterm" + C.z),
+    bar, "",
+  ].join("\r\n");
+}
+
 // 为会话创建 xterm Terminal 并打开到其挂载容器（首次显示/首条数据前调用）
 function ensureTerm(s) {
   if (s.term) return s.term;
@@ -724,11 +790,19 @@ function mountTerm(s, container) {
   fitTerm(s);
 }
 
+// 终端最小列数：欢迎框占 80 列（4 留白 + 72 框 + 4 留白），再窄就折行错位。
+const MIN_TERM_COLS = 80;
+
 // 按容器尺寸适配行列数，变化时通知远端（SSH window_change / ConPTY resize；串口无 PTY 忽略）
 function fitTerm(s) {
   if (!s || !s.term || !s.termBox || !s.termBox.isConnected) return;
   if (s.fit) { try { s.fit.fit(); } catch (_) {} }
-  const c = s.term.cols, r = s.term.rows;
+  let c = s.term.cols, r = s.term.rows;
+  // 列数下限：容器再窄也不缩到 80 以下（宁可局部横向裁剪，也不让欢迎框折行）。
+  // 窗口 minWidth 已在 tauri.conf.json 调到能容纳 80 列，这里是双保险。
+  if (c < MIN_TERM_COLS && typeof s.term.resize === "function") {
+    try { s.term.resize(MIN_TERM_COLS, r); c = MIN_TERM_COLS; } catch (_) {}
+  }
   if (c > 0 && r > 0 && (c !== s.sentCols || r !== s.sentRows)) {
     s.sentCols = c;
     s.sentRows = r;
@@ -1082,7 +1156,7 @@ async function createSession(params) {
   const s = {
     id,
     desc,
-    welcome: `=== 已连接 ${desc} (会话 #${id}) ===\n`,
+    welcome: welcomeBanner(`已连接 ${desc} (会话 #${id})`),
     connParams: { ...params },   // 断开后按 R 重连时复用的连接参数
     logChunks: [],
     logLen: 0,
@@ -1121,7 +1195,7 @@ async function createLocalSession(kind) {
     id,
     desc: name,
     local: true, // 本地会话：无 SFTP / 状态监视 / cd 跟随
-    welcome: `=== 本地 ${name} (会话 #${id}) ===\n`,
+    welcome: welcomeBanner(`本地 ${name} 终端 (会话 #${id})`),
     logChunks: [],
     logLen: 0,
     dec: new TextDecoder("utf-8", { fatal: false }),
@@ -1156,7 +1230,7 @@ async function createSerialSession(p) {
     id,
     desc,
     serial: true, // 串口会话：无 SFTP / 状态监视 / cd 跟随 / 自动刷新
-    welcome: `=== 串口 ${p.com}@${p.baud} ${p.dataBits}${p.parity === "odd" ? "O" : p.parity === "even" ? "E" : "N"}${p.stopBits} (会话 #${id}) ===\n`,
+    welcome: welcomeBanner(`串口 ${p.com}@${p.baud} ${p.dataBits}${p.parity === "odd" ? "O" : p.parity === "even" ? "E" : "N"}${p.stopBits} (会话 #${id})`),
     logChunks: [],
     logLen: 0,
     dec: new TextDecoder("utf-8", { fatal: false }),
@@ -1243,11 +1317,11 @@ async function reconnectSession(s) {
   };
   let r = await tryConnect();
   if (r.err && r.err.includes("主机指纹校验失败")) {
-    // 指纹变更：告警并允许用户确认更新后重试一次（与首页连接流程一致）
+    // 指纹不一致：确认是否为新机器（同一 IP 换机器/服务器重装都会触发），同意则覆盖重试
     const fps = r.err.match(/SHA256:[A-Za-z0-9+/=]{20,}/g) || [];
     const newFp = fps[fps.length - 1];
-    const upd = await uiConfirm("主机指纹变更警告",
-      `该服务器的主机指纹与已保存的不一致！\n\n已保存：${fps[0] || "?"}\n当前实际：${newFp || "?"}\n\n可能存在中间人攻击，或服务器主机密钥已更换（如重装系统）。\n若确认是服务器变更，可更新指纹并重连。`, "更新指纹并重连");
+    const upd = await uiConfirm("检测到新的主机指纹",
+      `同一地址 ${p.host}:${p.port} 呈现了与上次不同的主机指纹。\n\n已保存：${fps[0] || "?"}\n当前：${newFp || "?"}\n\n如果这是你新接入的机器（或服务器重装），更新后继续连接；如果不确定，请取消。`, "是新机器，更新并连接");
     if (upd && newFp) {
       const kh = knownHosts();
       kh[`${p.host}:${p.port}`] = newFp;
@@ -1448,11 +1522,11 @@ async function doConnect() {
   } catch (e) {
     const msg = String(e);
     if (msg.includes("主机指纹校验失败")) {
-      // 指纹与已保存不一致：可能是中间人攻击或服务器重装，明确告警后允许用户确认更新
+      // 指纹与已保存不一致：同一 IP 换了机器或服务器重装都会触发，交由用户确认是否新机器
       const fps = msg.match(/SHA256:[A-Za-z0-9+/=]{20,}/g) || [];
       const newFp = fps[fps.length - 1];
-      const upd = await uiConfirm("主机指纹变更警告",
-        `该服务器的主机指纹与已保存的不一致！\n\n已保存：${fps[0] || "?"}\n当前实际：${newFp || "?"}\n\n可能存在中间人攻击，或服务器主机密钥已更换（如重装系统）。\n若确认是服务器变更，可更新指纹并重连。`, "更新指纹并重连");
+      const upd = await uiConfirm("检测到新的主机指纹",
+        `同一地址 ${p.host}:${p.port} 呈现了与上次不同的主机指纹。\n\n已保存：${fps[0] || "?"}\n当前：${newFp || "?"}\n\n如果这是你新接入的机器（或服务器重装），更新后继续连接；如果不确定，请取消。`, "是新机器，更新并连接");
       if (upd && newFp) {
         const kh = knownHosts();
         kh[`${p.host}:${p.port}`] = newFp;
@@ -1535,7 +1609,7 @@ function saveGroups(g) {
   localStorage.setItem(GROUP_KEY, JSON.stringify(g));
 }
 
-function fillForm(h) {
+async function fillForm(h) {
   if (h.kind === "serial") {
     $("sel-ctype").value = "serial";
     $("sel-baud").value = String(h.port);
@@ -1554,12 +1628,15 @@ function fillForm(h) {
   $("in-password").value = "";   // 先清残留，避免串到另一条无保存凭据的记录
   $("in-keypass").value = "";
   syncConnTypeUI();
-  // 凭据无感回填：从系统凭据管理器静默取回密码/私钥口令（不存在则保持为空）
+  // 凭据无感回填：从系统凭据管理器静默取回密码/私钥口令（不存在则保持为空）。
+  // 必须 await：双击历史连接时紧接着就 doConnect 读密码框，不等待会读到空值，
+  // 表现为"密码没保存"。单击场景不 await 也无妨，但统一等待更安全。
   const auth = h.auth || "password";
   const slot = auth === "key" ? "kp" : "pw";
-  invoke("secret_load", { kind: "ssh", host: h.host, port: h.port, username: h.username, slot })
-    .then((v) => { if (v) $(auth === "key" ? "in-keypass" : "in-password").value = v; })
-    .catch(() => {});   // 静默增强：取不到不影响手动输入
+  try {
+    const v = await invoke("secret_load", { kind: "ssh", host: h.host, port: h.port, username: h.username, slot });
+    if (v) $(auth === "key" ? "in-keypass" : "in-password").value = v;
+  } catch (_) {}   // 静默增强：取不到不影响手动输入
 }
 
 // 显示名：优先备注
@@ -1734,7 +1811,7 @@ function renderHistory() {
       item.title = `${historyLabel(h)}  (${fullLabel(h)})`;
       item.innerHTML = `<span class="recent-icon">${histIcon(h)}</span><span class="recent-label">${esc(historyLabel(h))}</span>`;
       item.onclick = () => { fillForm(h); $("in-password").focus(); };
-      item.ondblclick = () => { fillForm(h); doConnect(); };
+      item.ondblclick = async () => { await fillForm(h); doConnect(); };  // 等凭据回填完再连接（否则密码读到空值）
       grid.appendChild(item);
     }
   }
@@ -1798,7 +1875,7 @@ function renderHistory() {
         item.title = `${historyLabel(h)}  (${fullLabel(h)})`;
         item.innerHTML = `<span class="tree-item-icon">${histIcon(h)}</span><span class="side-label">${esc(historyLabel(h))}</span>`;
         item.onclick = () => { fillForm(h); activateTab("home"); $("in-password").focus(); };
-        item.ondblclick = () => { fillForm(h); doConnect(); };
+        item.ondblclick = async () => { await fillForm(h); doConnect(); };  // 等凭据回填完再连接（否则密码读到空值）
         item.oncontextmenu = (ev) => {
           ev.preventDefault();
           ev.stopPropagation();
@@ -4331,9 +4408,12 @@ $("modal-mask").onclick = (ev) => {
 
 // ---------------------------------------------------------------- 初始化
 
-// 状态栏右侧：版本号 + 署名
+// 状态栏右侧：版本号 + 署名；同时更新全局版本号供欢迎框打印
 invoke("app_version").then((v) => {
-  if (v) $("st-right").textContent = `v${v} · PowerBy: xinhaojie@foxmail.com`;
+  if (v) {
+    APP_VERSION = v;
+    $("st-right").textContent = `v${v} · PowerBy: xinhaojie@foxmail.com`;
+  }
 }).catch(() => {});
 
 restoreConnForm();
