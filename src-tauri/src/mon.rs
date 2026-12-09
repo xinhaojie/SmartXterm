@@ -30,13 +30,20 @@ fn registry() -> &'static Mutex<HashMap<u32, Arc<AtomicBool>>> {
 // POSIX sh 采集脚本：经 base64 -> sh 管道执行，避免用户默认 shell（fish 等）语法不兼容。
 // 字段：S|主机名|CPU计数(8项)|内存kB(总量 可用)|网卡累计字节(收 发)|运行秒数|
 //       ESTABLISHED 连接的本地端口(hex 空格分隔)|登录用户(名 x次数)|挂载点:使用率
+//
+// 网卡统计坑：/proc/net/dev 接口名右对齐、长度不一。旧写法 -F'[: ]+' 依赖行首空格
+// 把字段顶到固定位置，遇到顶格的长网卡名（如 enp1s0）会整体错位一位——
+// $3 从"收字节"变成"收包数"，网速被低估约千倍（表现为一直 0.0x Mb/s）。
+// 现改为按冒号切分：接口名去空格，数据段 split 后 a[1]=收字节、a[9]=发字节；
+// 并用 /sys/class/net/<iface>/device 过滤掉 docker0/br-/veth 等虚拟网卡，
+// 只统计物理网卡（sysfs 不可用时回退为统计所有非 lo 网卡）。
 const SCRIPT: &str = r#"
 while true; do
   printf 'S|%s|%s|%s|%s|%s|%s|%s|%s\n' \
    "$(hostname 2>/dev/null || uname -n)" \
    "$(awk '/^cpu /{printf "%s %s %s %s %s %s %s %s",$2,$3,$4,$5,$6,$7,$8,$9;exit}' /proc/stat)" \
    "$(awk '/^MemTotal:/{t=$2}/^MemAvailable:/{a=$2}END{printf "%d %d",t,a}' /proc/meminfo)" \
-   "$(awk -F'[: ]+' '$2!=""&&$2!="lo"{rx+=$3;tx+=$11}END{printf "%d %d",rx,tx}' /proc/net/dev)" \
+   "$(awk -F: 'BEGIN{h=(system("test -d /sys/class/net")==0)}/:/{i=$1;gsub(/^[ \t]+|[ \t]+$/,"",i);if(i=="lo")next;if(h&&system("test -e /sys/class/net/"i"/device")!=0)next;v=$2;gsub(/^[ \t]+/,"",v);split(v,a,/ +/);rx+=a[1];tx+=a[9]}END{printf "%d %d",rx+0,tx+0}' /proc/net/dev)" \
    "$(awk '{printf "%d",$1;exit}' /proc/uptime)" \
    "$(awk 'FNR>1&&$4=="01"{split($2,a,":");printf "%s ",a[2]}' /proc/net/tcp /proc/net/tcp6 2>/dev/null)" \
    "$(who 2>/dev/null | awk '{print $1}' | sort | uniq -c | awk '{printf "%s x%d ",$2,$1}')" \

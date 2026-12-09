@@ -650,7 +650,7 @@ function termWidth(str) {
 }
 
 // 软件版本号：初始化时由后端 app_version 覆盖为准确值；默认值仅用于后端尚未返回的极早时刻
-let APP_VERSION = "2.2.6";
+let APP_VERSION = "2.2.7";
 
 // SmartXterm 欢迎框（MobaXterm 风格）：ASCII 方框 + 居中标题 + 缩进条目 + 绿色标记 + 蓝色链接。
 // 尺寸：框总宽 72 列，终端里左右各留 4 列（4 + 72 + 4 = 80，与终端最小 80 列一一对应）。
