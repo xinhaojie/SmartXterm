@@ -17,6 +17,7 @@ mod crypto;
 mod datafmt;
 mod hexedit;
 mod nettool;
+mod mdns;
 mod datadir;
 mod elevate;
 

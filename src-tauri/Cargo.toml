@@ -1,6 +1,6 @@
 [package]
 name = "SmartXterm"
-version = "2.2.7"
+version = "2.3.0"
 edition = "2021"
 
 [build-dependencies]
@@ -31,6 +31,9 @@ unftp-core = "0.1"
 async-trait = "0.1"
 qrcodegen = "1"
 if-addrs = "0.13"
+# mDNS 客户端：把 xxx.local 主机名解析为局域网 IP（系统 getaddrinfo 在 Windows 上不解析 .local）
+# 自带守护线程，默认 feature 已含 async（recv_async），不绑定任何 async runtime
+mdns-sd = "0.21"
 # 加密工具：摘要 / 对称 / 非对称（全部纯 Rust，windows-gnu 无需 NASM）
 md-5 = "0.10"
 sha2 = "0.10"

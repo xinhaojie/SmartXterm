@@ -110,7 +110,12 @@ pub async fn probe_fingerprint(state: &SshState, host: String, port: u16) -> Res
                 mismatch: Arc::new(AtomicBool::new(false)),
             };
             let actual = handler.actual_fp.clone();
-            let fut = client::connect(config, (host.as_str(), port), handler);
+            // 指纹探测也要能连上 .local：同样走内置 mDNS 解析（失败则原样，回退系统 DNS）
+            let connect_host = crate::mdns::resolve_local(&host, 3000)
+                .await
+                .map(|ip| ip.to_string())
+                .unwrap_or(host.clone());
+            let fut = client::connect(config, (connect_host.as_str(), port), handler);
             let h = tokio::time::timeout(Duration::from_secs(10), fut)
                 .await
                 .map_err(|_| format!("探测 {}:{} 超时（10 秒）", host, port))?
@@ -315,6 +320,17 @@ async fn setup(
 ) -> Result<(Handle<ClientHandler>, tokio::task::AbortHandle), String> {
     emit_info(&app, Some(id), "info", format!("正在连接 {}:{} …", p.host, p.port));
 
+    // .local 主机名走内置 mDNS 解析；普通域名/IP 原样使用（系统 DNS 或直连）
+    // 解析前先看进程内缓存，提示区分「缓存命中」（本次运行第二次连接，零延迟）
+    let hit_cache = crate::mdns::cached_ip(&p.host).is_some();
+    let connect_host = if let Some(ip) = crate::mdns::resolve_local(&p.host, 3000).await {
+        let how = if hit_cache { "mDNS 缓存命中" } else { "mDNS 已解析" };
+        emit_info(&app, Some(id), "info", format!("{how} {} → {}", p.host, ip));
+        ip.to_string()
+    } else {
+        p.host.clone()
+    };
+
     let config = Arc::new(client::Config {
         keepalive_interval: Some(Duration::from_secs(15)),
         ..Default::default()
@@ -326,7 +342,7 @@ async fn setup(
         mismatch: Arc::new(AtomicBool::new(false)),
     };
     let (actual_fp, mismatch) = (handler.actual_fp.clone(), handler.mismatch.clone());
-    let mut h = match client::connect(config, (p.host.as_str(), p.port), handler).await {
+    let mut h = match client::connect(config, (connect_host.as_str(), p.port), handler).await {
         Ok(h) => h,
         Err(e) => {
             // 指纹被拒：给出明确的安全告警（含期望/实际指纹），而非笼统的连接失败

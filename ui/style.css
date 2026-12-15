@@ -802,7 +802,8 @@ input:focus, select:focus {
 /* 竖线光标由 xterm（cursorStyle:"bar" + cursorBlink）原生渲染 */
 
 /* 终端外观设置弹窗 */
-.dlg-appear .dlg-check { display: flex; align-items: center; gap: 6px; margin-bottom: 10px; font-size: 13px; cursor: pointer; }
+.dlg-appear .dlg-check { display: flex; align-items: center; gap: 6px; margin-bottom: 10px; font-size: 13px; line-height: 1.45; cursor: pointer; }
+.dlg-appear .dlg-check small { color: var(--text-dim); font-size: 11.5px; opacity: 0.85; }
 .dlg-appear-grid {
   display: grid;
   grid-template-columns: 80px 1fr;
@@ -1123,6 +1124,14 @@ input:focus, select:focus {
   border-radius: 3px;
 }
 .cb-gname:hover { color: var(--accent); background: var(--row-hover); }
+/* 展开的分组：标题用主题色实心胶囊 + 加粗，一眼区别于收起的分组 */
+.cb-group.open .cb-gname {
+  color: #fff;
+  font-weight: 600;
+  background: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent-dark);
+}
+.cb-group.open .cb-gname:hover { background: var(--accent-dark); color: #fff; }
 .cmd-btn {
   height: 22px;
   padding: 0 6px;

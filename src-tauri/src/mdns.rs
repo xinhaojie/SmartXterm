@@ -1,0 +1,117 @@
+// mDNS 客户端模块：把 xxx.local 主机名解析为局域网 IP。
+//
+// 背景：Windows 的 getaddrinfo 默认不解析 .local（需装 Bonjour），导致输入
+// debian.local 这类主机名无法连接。这里在应用内跑一个轻量 mDNS 查询（RFC 6762），
+// 直接向局域网组播询问该主机的 A/AAAA 记录。
+//
+// 只处理以 .local 结尾的主机名；其他主机名返回 None，由调用方回退到系统 DNS，
+// 因此普通域名/IP 的行为完全不变。连接成功后 known_hosts 指纹、凭据仍按原始
+// .local 主机名存档，解析出的 IP 只用于建立 TCP 连接——换 IP 不丢信任。
+//
+// mdns-sd 自带守护线程，不绑定 tokio；通过其默认的 async feature 用 recv_async 等待。
+//
+// 解析结果做进程内缓存：本次软件运行期间，同一 .local 主机名第二次连接直接从内存取 IP，
+// 无需再等组播查询（首次约 3 秒，之后近乎零延迟）。缓存不落盘——每次打开软件自然清空，
+// 避免设备换 IP 后一直用旧地址。
+
+use mdns_sd::{HostnameResolutionEvent, ServiceDaemon};
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+// 全局单守护线程：mDNS 走 UDP 5353 组播，复用一个 daemon 避免每个连接都建 socket/抢端口。
+// 用 Option 包一层：初始化失败（端口被独占等）不 panic，回退系统解析即可。
+static DAEMON: OnceLock<Option<ServiceDaemon>> = OnceLock::new();
+
+// 进程内解析缓存：key 为规范化（小写、无尾点）的 .local 主机名，value 为解析出的 IP。
+// 纯内存、不持久化：进程退出即清空，符合"每次打开软件清空缓存"。
+static CACHE: OnceLock<Mutex<HashMap<String, IpAddr>>> = OnceLock::new();
+
+fn cache() -> &'static Mutex<HashMap<String, IpAddr>> {
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn daemon() -> Option<&'static ServiceDaemon> {
+    DAEMON
+        .get_or_init(|| match ServiceDaemon::new() {
+            Ok(d) => Some(d),
+            Err(e) => {
+                eprintln!("[mdns] 守护线程初始化失败: {e}");
+                None
+            }
+        })
+        .as_ref()
+}
+
+/// 仅查进程内缓存、不触发 mDNS 查询：供连接提示区分「缓存命中 / 首次解析」。
+pub fn cached_ip(host: &str) -> Option<IpAddr> {
+    let trimmed = host.trim().trim_end_matches('.');
+    if trimmed.is_empty() || !trimmed.to_ascii_lowercase().ends_with(".local") {
+        return None;
+    }
+    cache().lock().unwrap().get(&trimmed.to_ascii_lowercase()).copied()
+}
+
+/// 把 .local 主机名解析为 IP。非 .local 主机名返回 None（调用方走系统 DNS）。
+/// timeout_ms：mDNS 查询超时，通常 2~3 秒足够；外层再加少量缓冲防止 channel 异常不返回。
+pub async fn resolve_local(host: &str, timeout_ms: u64) -> Option<IpAddr> {
+    let trimmed = host.trim().trim_end_matches('.');
+    if trimmed.is_empty() || !trimmed.to_ascii_lowercase().ends_with(".local") {
+        return None;
+    }
+    // 规范化缓存 key（小写、无尾点）：Debian.local. / debian.local 命中同一条
+    let key = trimmed.to_ascii_lowercase();
+    if let Some(cached) = cache().lock().unwrap().get(&key).copied() {
+        return Some(cached);   // 本次运行已解析过：零延迟返回
+    }
+
+    let d = daemon()?;
+
+    // resolve_hostname 要求以点结尾的 FQDN：debian.local -> debian.local.
+    // 先 trim 尾点再统一补一个，避免 debian.local. 变成 debian.local.local.
+    let fqdn = format!("{trimmed}.");
+    let rx = match d.resolve_hostname(&fqdn, Some(timeout_ms)) {
+        Ok(rx) => rx,
+        Err(e) => {
+            eprintln!("[mdns] 发起 {fqdn} 查询失败: {e}");
+            return None;
+        }
+    };
+
+    let wait = async {
+        while let Ok(ev) = rx.recv_async().await {
+            match ev {
+                HostnameResolutionEvent::AddressesFound(_, addrs) => {
+                    // 优先 IPv4：SSH 场景最常见，也避开 link-local IPv6 的 scope_id 问题
+                    // （to_ip_addr 会丢弃 scope，fe80:: 这类地址可能无法直接连接）。
+                    let mut ips: Vec<IpAddr> = addrs.iter().map(|s| s.to_ip_addr()).collect();
+                    ips.sort_by_key(|ip| if ip.is_ipv4() { 0 } else { 1 });
+                    if let Some(ip) = ips.into_iter().next() {
+                        return Some(ip);
+                    }
+                }
+                HostnameResolutionEvent::SearchTimeout(_)
+                | HostnameResolutionEvent::SearchStopped(_) => break,
+                _ => {}
+            }
+        }
+        None
+    };
+
+    let result = tokio::time::timeout(Duration::from_millis(timeout_ms + 300), wait)
+        .await
+        .ok()
+        .flatten();
+
+    // 拿到地址就停掉这次查询；到点自然结束也无害（幂等）。
+    let _ = d.stop_resolve_hostname(&fqdn);
+
+    // 解析成功写入进程内缓存；失败不缓存，下次连接会重试（设备可能刚上线）
+    if let Some(ip) = result {
+        cache().lock().unwrap().insert(key, ip);
+        Some(ip)
+    } else {
+        None
+    }
+}

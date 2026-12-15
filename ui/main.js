@@ -267,7 +267,7 @@ function kwFilter(s, text) {
       if (s.closed || !s.term) { s.kwTail = ""; return; }
       const t = s.kwTail || "";
       s.kwTail = "";
-      if (t) s.term.write(kwProcess(s, t, true).out);
+      if (t) s.term.write(kwProcess(s, t, true).out, () => calibrateCdFromScreen(s));
     }, 40);
   }
   return out;
@@ -281,12 +281,65 @@ function kwPlain(s, text) {
   return out.replace(/\r?\n/g, "\r\n");
 }
 
+// ---------------------------------------------------------------- ZMODEM（sz/rz）防护
+// sz/rz 走 ZMODEM 协议：服务器送出 CAN+'B'/'0' 开头的二进制帧流，xterm.js 不认识，
+// 全部按转义序列渲染成满屏乱码并卡住终端（此前只能断开重连）。
+// 检测到帧头即进入过滤模式：发送 ZMODEM 标准中止序列（6 连 CAN）让 sz/rz 立即退出，
+// 后续帧丢弃不渲染（服务器端不受影响），短窗口静默后恢复渲染，终端无需重连；
+// 文件上传/下载请走左侧 SFTP 面板。
+const ZM_HEAD = /\x18[B0]/;   // 二进制帧头 CAN+'B' / hex 帧头 CAN+'0'
+
+function zmHint(s, msg) {
+  ensureTerm(s).write(kwPlain(s, `\r\n\x1b[33m[SmartXterm] ${msg}\x1b[0m\r\n`));
+}
+
+function zmFinish(s) {
+  if (!s.zm) return;
+  clearTimeout(s.zmTimer);
+  s.zmTimer = null;
+  s.zm = null;
+  zmHint(s, "ZMODEM 传输已取消并忽略，终端已恢复；如有残留乱码可输入 clear 清屏。文件上传/下载请使用 SFTP 面板。");
+}
+
+// 返回 true：本帧属于 ZMODEM 流，已吞掉不渲染
+function zmFilter(s, text) {
+  if (s.zm) {
+    // 只留尾部 64 字符用于结束判定，大文件传输不会撑内存
+    s.zm.buf = (s.zm.buf + text).slice(-64);
+    // sz 正常收尾：ZFIN 帧后紧跟 "OO"，此时立即恢复
+    if (s.zm.buf.endsWith("OO") && s.zm.buf.slice(0, -2).includes("\x18B")) { zmFinish(s); return true; }
+    clearTimeout(s.zmTimer);
+    s.zmTimer = setTimeout(() => zmFinish(s), 2500);
+    return true;
+  }
+  const m = ZM_HEAD.exec(text);
+  if (!m) return false;
+  // 帧头之前的普通文本（sz 命令回显、文件名等）照常渲染
+  if (m.index > 0) {
+    const head = text.slice(0, m.index);
+    ensureTerm(s).write(kwFilter(s, head), () => calibrateCdFromScreen(s));
+    logAppend(s, stripAnsi(head));
+  }
+  s.zm = { buf: text.slice(m.index) };
+  s.zmTimer = setTimeout(() => zmFinish(s), 2500);
+  invoke("ssh_send", { id: s.id, data: "\x18\x18\x18\x18\x18\x18" }).catch(() => {});
+  zmHint(s, "检测到 ZMODEM 传输（sz/rz），已发送中止请求：终端不支持自动收发文件，二进制数据流已忽略（不影响服务器）。文件上传/下载请使用左侧 SFTP 面板。");
+  return true;
+}
+
 listen("ssh-data", (e) => {
   const s = sessions.get(e.payload.id);
   if (!s) return;
   const text = s.dec.decode(b64ToBytes(e.payload.data), { stream: true });
-  ensureTerm(s).write(kwFilter(s, text));   // xterm 内部带缓冲与渲染调度，数据洪流也不阻塞 UI
-  logAppend(s, stripAnsi(text));
+  if (zmFilter(s, text)) return;   // ZMODEM 帧流：吞掉不渲染，防乱码卡死
+  const plain = stripAnsi(text);
+  // 第 3 层 pwd 兜底：cd 后若提示符提不到路径，会发一条带标记的命令，从回显里抓绝对路径
+  if (s.cdProbe) collectPwdProbe(s, plain);
+  ensureTerm(s).write(kwFilter(s, text), () => {
+    // 第 2 层：数据真正写入屏幕缓冲后，尝试从最新提示符行提取真实 cwd 校准 SFTP 目录
+    calibrateCdFromScreen(s);
+  });
+  logAppend(s, plain);
 });
 
 listen("ssh-info", (e) => {
@@ -307,7 +360,11 @@ listen("ssh-info", (e) => {
 
 listen("ssh-closed", (e) => {
   const s = sessions.get(e.payload.id);
-  if (s) { s.closed = true; showReconnectHint(s); }
+  if (s) {
+    s.closed = true;
+    if (s.zm) { clearTimeout(s.zmTimer); s.zmTimer = null; s.zm = null; }   // 清理 ZMODEM 过滤态
+    showReconnectHint(s);
+  }
   invoke("sysmon_stop", { id: e.payload.id }).catch(() => {});
   if (e.payload.id === activeId) $("sysbar").hidden = true;
   renderTabs();
@@ -650,7 +707,7 @@ function termWidth(str) {
 }
 
 // 软件版本号：初始化时由后端 app_version 覆盖为准确值；默认值仅用于后端尚未返回的极早时刻
-let APP_VERSION = "2.2.7";
+let APP_VERSION = "2.3.0";
 
 // SmartXterm 欢迎框（MobaXterm 风格）：ASCII 方框 + 居中标题 + 缩进条目 + 绿色标记 + 蓝色链接。
 // 尺寸：框总宽 72 列，终端里左右各留 4 列（4 + 72 + 4 = 80，与终端最小 80 列一一对应）。
@@ -1182,6 +1239,8 @@ async function createSession(params) {
   loadSftpHome(s);
   // 状态监视默认随连接自动打开（可在 SFTP 页关闭）
   if (sysmonPrefOn()) invoke("sysmon_start", { id }).catch(() => {});
+  // 「终端外观 → 注入服务器配色」开启时：连接成功后注入颜色别名与彩色提示符
+  injectServerColors(s);
   return id;
 }
 
@@ -1344,6 +1403,8 @@ async function reconnectSession(s) {
   s.closed = false;
   s.reconnecting = false;
   s.reconnHinted = false;
+  s.colorInjected = false;   // 重连是新 shell 会话：别名已失效，允许重新注入
+  injectServerColors(s);
   if (activeId === oldId) activeId = r.id;
   for (let i = 0; i < paneSlots.length; i++) if (paneSlots[i] === oldId) paneSlots[i] = r.id;
   // SFTP / 状态监视复位（旧连接的状态已失效）
@@ -1930,6 +1991,89 @@ async function sendInput(text) {
 
 function sftpFollowOn() { return $("ck-follow").checked; }
 
+// ---- cd 跟随三层校准（静态即时 → 提示符校准 → pwd 兜底）----
+// 会话状态：s.cdWatch={active,since} 第1/2层窗口；s.cdProbe={active,buf,since} 第3层 pwd 探测。
+// 三层逐级降级、任一层成功即止：准确度只升不降；提不到路径时退回第1层静态结果，不会更差。
+const CD_CALIBRATE_MS = 1200;      // 第2层：等 shell 打印新提示符的窗口
+const CD_PWD_TIMEOUT_MS = 2500;    // 第3层：pwd 命令回显的等待上限（shell 忙时可能排队）
+const CD_PROBE_MARK = "__SFTP_CWD_DONE__";
+
+// 从提示符行提取真实 cwd（绝对路径 / ~ / ~/sub）。只认以提示符符号结尾的行
+// ——即 shell 执行完命令后打印的新提示符；命令回显行不以符号结尾，天然被排除。
+// 覆盖 root@h:/etc# / [root@h /var/log]# / host:~$ / host ~ % / root@h:/# 等形态。
+// PS1 只显示末级目录名（\W）或自定义无路径（>>> / oh-my-zsh）时提不到 → 返回 null，降级 pwd。
+function cwdFromPrompt(line) {
+  const t = line.replace(/\s+$/, "");
+  if (!/[#$>%]$/.test(t)) return null;
+  const head = t.slice(0, -1);
+  const hits = head.match(/(^|[\s:@=])([/~][^\s]*)/g);
+  if (!hits || !hits.length) return null;
+  let p = hits[hits.length - 1].replace(/^[\s:@=]/, "").replace(/[\]}),]+$/, "");
+  // 类 Unix 绝对路径才可信；// 开头多为误判（如 Windows 盘符 C:\...），交第3层 pwd 定夺
+  if (p.startsWith("//")) return null;
+  return p || null;
+}
+
+// 统一的目录应用入口：~ 结合 sftp_home 展开成绝对路径，其余直接跟随
+function applyCdCwd(s, cwd) {
+  if (!cwd) return;
+  if (cwd === "~" || cwd.startsWith("~/")) {
+    const sub = cwd === "~" ? "" : cwd.slice(1);
+    invoke("sftp_home", { id: s.id })
+      .then((home) => followSftpTo(s, home.replace(/\/+$/, "") + sub, true))
+      .catch(() => {});
+  } else {
+    followSftpTo(s, cwd, true);
+  }
+}
+
+// 第2层：ssh-data 真正写入屏幕缓冲后调用。窗口内读到新提示符就用它覆盖静态结果
+// （可纠正 cd 失败误跳、cd $DIR / cd - 等静态无解的情况）。
+function calibrateCdFromScreen(s) {
+  const w = s.cdWatch;
+  if (!w || !w.active || s.closed || s.local || s.serial || !sftpFollowOn()) return;
+  if (Date.now() - w.since > CD_CALIBRATE_MS) return;   // 窗口已过：交给第3层/超时清理
+  const line = termCursorLine(s);
+  const cwd = cwdFromPrompt(line);
+  if (cwd) {                                            // 提示符已到且含路径：用它覆盖静态结果
+    w.active = false;                                   // 校准成功，结束第2层
+    applyCdCwd(s, cwd);
+    return;
+  }
+  // 提示符已刷新但不含路径（\W / 自定义 PS1）：不必再等窗口，静态有解即采信，无解走第3层
+  if (w.static && /[#$>%]\s*$/.test(line)) w.active = false;
+}
+
+// 第3层：第2层窗口内提不到提示符路径时，单独发一条带标记的 pwd（不改写用户敲的 cd 命令）。
+// 标记用 printf 拼接，命令回显里不会出现完整标记，只有 pwd 的真实回显行才会命中。
+function startPwdProbe(s) {
+  if (!s.cdWatch || !s.cdWatch.active || s.cdProbe || s.closed) return;
+  s.cdWatch.active = false;
+  s.cdProbe = { active: true, buf: "", since: Date.now() };
+  invoke("ssh_send", { id: s.id, data: `pwd; printf '__SFTP_CWD_%s__\\n' DONE\r` })
+    .catch(() => { s.cdProbe = null; });
+  setTimeout(() => { if (s.cdProbe && s.cdProbe.active && Date.now() - s.cdProbe.since >= CD_PWD_TIMEOUT_MS) s.cdProbe = null; }, CD_PWD_TIMEOUT_MS + 50);
+}
+
+// 第3层采集：原始输出里找标记，取标记前最近的一行绝对路径（pwd 的结果）
+function collectPwdProbe(s, plain) {
+  const p = s.cdProbe;
+  if (!p || !p.active || s.closed) return;
+  p.buf += plain;
+  if (p.buf.length > 8192) p.buf = p.buf.slice(-4096);
+  const i = p.buf.lastIndexOf(CD_PROBE_MARK);
+  if (i === -1) return;
+  const lines = p.buf.slice(0, i).split(/\r?\n/);
+  let cwd = null;
+  for (let k = lines.length - 1; k >= 0; k--) {
+    const ln = lines[k].replace(/\s+$/, "");
+    if (/^\//.test(ln)) { cwd = ln; break; }
+  }
+  p.active = false;
+  s.cdProbe = null;
+  if (cwd) applyCdCwd(s, cwd);
+}
+
 function isCdCmd(line) {
   return /^cd(\s|$)/.test(line) && !/[&|;\\]$/.test(line);
 }
@@ -1973,21 +2117,23 @@ function resolveCdPath(line, curPath) {
   return "/" + out.join("/");
 }
 
-// 回车时探测 cd（xterm onData "\r" 时调用）：解析成功则异步切换 SFTP 目录
+// 回车时探测 cd（xterm onData "\r" 时调用）：三层协作跟随 SFTP 目录。
+// 第1层静态解析即时跟随（简单 cd 零延迟）；同时打开校准窗口，用执行后的真实提示符/结果纠正。
 function detectCdFollow(s) {
   if (s.local || s.serial || !sftpFollowOn()) return;
   const probe = stripPrompt(termCursorLine(s));
   if (!probe || !isCdCmd(probe)) return;
+  // 每次 cd 都重置校准状态：取消上一轮可能挂着的 pwd 探测，避免命令交错串台
+  if (s.cdProbe) s.cdProbe.active = false;
+  // 第1层：静态解析，成功则立即跟随（复杂 cd 解析不出，交给第2/3层）
   const cd = resolveCdPath(probe, s.curPath || "/");
-  if (!cd) return;
-  if (cd.startsWith("~")) {
-    const sub = cd === "~" ? "" : cd.slice(1);   // "~" 或 "~/x" 的子路径部分
-    invoke("sftp_home", { id: s.id })
-      .then((home) => followSftpTo(s, home.replace(/\/+$/, "") + sub, true))
-      .catch(() => {});
-  } else {
-    followSftpTo(s, cd, true);
-  }
+  const w = s.cdWatch = { active: true, since: Date.now(), static: !!cd };
+  if (cd) applyCdCwd(s, cd);
+  // 第2层在 ssh-data 写入回调里逐帧尝试；超时仍未校准则由第3层 pwd 兜底
+  // 用引用比对（s.cdWatch === w）：连续两次 cd 时，第一次的定时器不得误触发第二次
+  setTimeout(() => {
+    if (s.cdWatch === w && w.active && Date.now() - w.since >= CD_CALIBRATE_MS) startPwdProbe(s);
+  }, CD_CALIBRATE_MS + 30);
 }
 
 async function followSftpTo(s, path, quiet) {
@@ -3039,12 +3185,12 @@ function renderCmdBar() {
   for (const g of groups) {
     const items = list.filter((c) => (c.group || "default") === g.id);
     if (items.length === 0) continue;
-    const seg = document.createElement("div");
-    seg.className = "cb-group";
-    seg.dataset.gid = g.id;
     const open = isOpen(g);
+    const seg = document.createElement("div");
+    seg.className = "cb-group" + (open ? " open" : "");   // 展开态加 class，CSS 高亮区别于收起的分组
+    seg.dataset.gid = g.id;
     const gname = document.createElement("span");
-    gname.className = "cb-gname";
+    gname.className = "cb-gname" + (open ? " open" : "");
     gname.textContent = `${open ? "▾" : "▸"} ${g.name}`;
     gname.title = "点击展开/收起该分组的按钮";
     gname.onclick = () => {
@@ -3938,6 +4084,42 @@ $("mi-restore-cmds").onclick = async () => {
   restoreBuiltinCmds();
 };
 
+// ---------------------------------------------------------------- 服务器配色注入（可选，默认关）
+// 「终端外观」里勾选后，SSH 连接成功（含断线重连）时向 shell 注入一组颜色别名 + 彩色提示符。
+// 只改当前会话的运行时环境（alias / PS1），不写任何服务器配置文件，断开即失效、不影响设备；
+// 让精简固件（无彩色 alias 的嵌入式 rootfs）也能有 MobaXterm 式的彩色终端体验。
+const COLOR_INJECT_KEY = "inject_color_pref";
+// 默认开启：未做过选择（无 localStorage 记录）时视为开启；在「选项 → 终端外观」里可关闭
+function colorInjectOn() { return localStorage.getItem(COLOR_INJECT_KEY) !== "0"; }
+
+// 注入命令：核心安全集（GNU ls/grep 全版本支持 --color=auto）。egrep/fgrep 映射到 grep -E/-F，
+// 避免"服务器无 egrep 可执行文件"的情况。diff/ip/dmesg/lsblk 的 --color 仅较新版本支持，
+// 先试运行探测（吞掉输出，失败返回非零），支持才定义别名，老版本设备不会因此报错。
+// PS1 仅在 bash 下覆盖（条件保护，zsh/ash 不受影响），且只加颜色不改结构
+// （仍为 \u@\h:\w\$，SFTP cd 提示符校准的路径解析不受影响）。
+function buildColorInjectCmd() {
+  return "alias ls='ls --color=auto';alias ll='ls -l --color=auto';alias la='ls -A --color=auto';" +
+    "alias grep='grep --color=auto';alias egrep='grep -E --color=auto';alias fgrep='grep -F --color=auto';" +
+    "diff --color=auto /dev/null /dev/null >/dev/null 2>&1 && alias diff='diff --color=auto';" +
+    "ip -color=auto link >/dev/null 2>&1 && alias ip='ip -color=auto';" +
+    "dmesg --color=auto >/dev/null 2>&1 && alias dmesg='dmesg --color=auto';" +
+    "lsblk --color=auto >/dev/null 2>&1 && alias lsblk='lsblk --color=auto';" +
+    "[ -n \"$BASH_VERSION\" ] && PS1='\\[\\e[01;32m\\]\\u@\\h\\[\\e[0m\\]:\\[\\e[01;34m\\]\\w\\[\\e[0m\\]\\$ ';";
+}
+
+function injectServerColors(s) {
+  if (!s || s.local || s.serial || s.closed || !colorInjectOn()) return;
+  if (s.colorInjected) return;
+  s.colorInjected = true;
+  // 延迟发送：等登录提示 / motd 先输出完，注入命令的回显排在欢迎内容之后
+  setTimeout(() => {
+    if (s.closed) return;
+    ensureTerm(s).write(kwPlain(s,
+      "\r\n\x1b[90m[SmartXterm] 已注入服务器配色（彩色 ls/grep/diff/ip 等命令与提示符）：仅当前会话生效，不影响设备配置；如需关闭可在「选项 → 终端外观」取消勾选\x1b[0m\r\n"));
+    invoke("ssh_send", { id: s.id, data: buildColorInjectCmd() + "\r" }).catch(() => {});
+  }, 1200);
+}
+
 // ---------------------------------------------------------------- 终端外观设置（背景色/字体颜色/字体/字号，localStorage 持久化）
 
 const TERM_APPEARANCE_KEY = "term_appearance";
@@ -4010,6 +4192,9 @@ $("mi-term-appearance").onclick = async () => {
     <div class="dlg-appear">
       <label class="dlg-check"><input type="checkbox" id="dlg-term-on"${saved.on ? " checked" : ""} /> 启用自定义外观（不勾选则跟随亮/暗主题）</label>
       <label class="dlg-check"><input type="checkbox" id="dlg-kw"${kwPrefOn ? " checked" : ""} /> 关键词高亮（error / info / debug / IP 地址自动着色）</label>
+      <label class="dlg-check"><input type="checkbox" id="dlg-inject"${colorInjectOn() ? " checked" : ""} />
+        <span>连接后注入服务器配色（彩色 ls / grep / diff / ip 等命令 + 彩色提示符，终端显示更好看）<br /><small>不影响设备配置，仅当前会话运行时生效，断开即失效；老系统命令会自动探测后跳过</small></span>
+      </label>
       <div class="dlg-presets">
         <span class="dlg-presets-label">快速预设</span>
         ${TERM_PRESETS.map((p, i) => `<button type="button" class="dlg-preset" id="dlg-preset-${i}" data-i="${i}">${p[0]}</button>`).join("")}
@@ -4063,6 +4248,9 @@ $("mi-term-appearance").onclick = async () => {
     localStorage.setItem(TERM_APPEARANCE_KEY, JSON.stringify(collect()));
     localStorage.setItem("term_type", $("dlg-term-type").value);
     setKwHighlight($("dlg-kw").checked);   // 关键词高亮随弹窗保存
+    localStorage.setItem(COLOR_INJECT_KEY, $("dlg-inject").checked ? "1" : "0");
+    // 刚勾选：立即对当前所有已连接的 SSH 会话注入，无需重连
+    if ($("dlg-inject").checked) for (const s of sessions.values()) injectServerColors(s);
   }
   applyTermAppearance(loadTermAppearance());
 };
