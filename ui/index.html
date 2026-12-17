@@ -76,6 +76,8 @@
           <span class="mg-label">其他工具<span class="mg-arrow">▸</span></span>
           <div class="menu-sub">
             <div class="menu-entry" id="tool-barcode">二维码 / 条码生成</div>
+            <div class="menu-entry" id="tool-pcalc">程序员计算器</div>
+            <div class="menu-entry" id="tool-timestamp">时间戳转换</div>
             <div class="menu-entry" id="tool-ipquery">IP 地址查询</div>
             <div class="menu-entry" id="tool-dns">域名解析</div>
           </div>
@@ -89,7 +91,7 @@
         <div class="menu-entry" id="mi-license">MIT 版权声明</div>
       </div>
     </span>
-    <span id="menu-clock" class="menu-right" title="本地系统时间"><span class="clock-icon">🕐</span> <span id="clock-text"></span></span>
+    <div id="quick-tools" class="quick-tools"></div>
     <span id="menu-theme" class="menu-item" title="切换亮/暗主题">🌙 暗黑模式</span>
   </div>
 
@@ -102,6 +104,18 @@
         <button class="strip-btn stab-icon active" data-tab="sessions" title="会话">🖥️</button>
         <button class="strip-btn stab-icon" data-tab="sftp" title="SFTP">📁</button>
         <button class="strip-btn stab-icon" data-tab="cmds" title="快捷命令">⚡</button>
+        <div id="side-clock" title="本地系统时间">
+          <div class="flip-group flip-date">
+            <div class="flip-unit" data-unit="mm"><div class="flip-half up"><b></b></div><div class="flip-half down"><b></b></div></div>
+            <div class="flip-unit" data-unit="dd"><div class="flip-half up"><b></b></div><div class="flip-half down"><b></b></div></div>
+          </div>
+          <div class="flip-week" id="clock-week" title="星期">日</div>
+          <div class="flip-group flip-time">
+            <div class="flip-unit" data-unit="hh"><div class="flip-half up"><b></b></div><div class="flip-half down"><b></b></div></div>
+            <div class="flip-unit" data-unit="mi"><div class="flip-half up"><b></b></div><div class="flip-half down"><b></b></div></div>
+            <div class="flip-unit" data-unit="ss"><div class="flip-half up"><b></b></div><div class="flip-half down"><b></b></div></div>
+          </div>
+        </div>
         <div class="strip-label" id="strip-label">会话</div>
       </div>
       <div id="side-panel">
@@ -316,6 +330,7 @@
       <div id="modal-title"><span id="modal-title-text">提示</span><button id="modal-close" type="button" title="关闭">✕</button></div>
       <div id="modal-body"></div>
       <div id="modal-btns">
+        <span id="modal-tip" hidden>💡 工具窗口可拖动右下角缩放，下次打开会保持上次的大小</span>
         <button id="dlg-cancel" class="btn">取消</button>
         <button id="dlg-ok" class="btn primary">确定</button>
       </div>
@@ -324,6 +339,7 @@
 
   <script src="lib/xterm.js"></script>
   <script src="lib/xterm-addon-fit.js"></script>
+  <script src="lib/xterm-addon-webgl.js"></script>
   <script src="main.js"></script>
   <script src="toolpanel.js"></script>
 </body>

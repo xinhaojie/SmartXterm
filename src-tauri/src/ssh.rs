@@ -102,6 +102,10 @@ pub async fn probe_fingerprint(state: &SshState, host: String, port: u16) -> Res
             let config = Arc::new(client::Config {
                 // 探测专用：快速超时，避免不可达主机拖住 UI
                 inactivity_timeout: Some(Duration::from_secs(8)),
+                // russh 默认 nodelay=false（Nagle 开启）：Nagle+延迟ACK 会把连发的按键攒进
+                // 一个包（局域网约 40ms 一批），表现为长按退格三四个字符一起消失、
+                // 快速输入的回显和后续输出一起出现。SSH 交互必须禁用 Nagle。
+                nodelay: true,
                 ..Default::default()
             });
             let handler = ClientHandler {
@@ -246,8 +250,11 @@ async fn io_loop(
     mut resize_rx: mpsc::Receiver<(u16, u16)>,
 ) {
     // 输出批量合并：攒 16ms 或 32KB 再发一次，事件数降一个数量级，肉眼无延迟。
+    // 例外：小数据（交互回显/tab 补全，<1KB）到达即发不等合并窗口——局域网下
+    // 16ms ticker 是输入"不跟手"的主要延迟源之一。
     const FLUSH_MS: u64 = 16;
     const FLUSH_BYTES: usize = 32 * 1024;
+    const SMALL_FLUSH_BYTES: usize = 1024;
     let mut pending: Vec<u8> = Vec::with_capacity(FLUSH_BYTES);
     let mut ticker = tokio::time::interval(Duration::from_millis(FLUSH_MS));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -277,7 +284,10 @@ async fn io_loop(
                     Some(ChannelMsg::Data { ref data }) => {
                         if !closed.load(Ordering::Relaxed) {
                             pending.extend_from_slice(data);
-                            if pending.len() >= FLUSH_BYTES { flush_pending(&app, id, &mut pending); }
+                            // 满 32KB 立即冲刷；或当前积压很小（交互回显）立即冲刷不等 ticker
+                            if pending.len() >= FLUSH_BYTES || pending.len() < SMALL_FLUSH_BYTES {
+                                flush_pending(&app, id, &mut pending);
+                            }
                         }
                     }
                     Some(ChannelMsg::ExtendedData { ref data, .. }) => {
@@ -333,6 +343,8 @@ async fn setup(
 
     let config = Arc::new(client::Config {
         keepalive_interval: Some(Duration::from_secs(15)),
+        // 禁用 Nagle（同上）：交互终端的按键回显不能被攒包，MobaXterm 等均启用此选项
+        nodelay: true,
         ..Default::default()
     });
 

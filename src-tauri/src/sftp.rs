@@ -415,11 +415,10 @@ async fn op_upload_dir(
     let r = async {
         let sftp = sftp_session(&h).await?;
         let local_path = Path::new(&local);
-        let folder = local_path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .ok_or_else(|| format!("无法获取目录名: {local}"))?;
-        let base_remote = format!("{}/{}", remote_root.trim_end_matches('/'), folder);
+        // 前端 uploadOne 已把拖入项/所选目录的名字拼进 remote（与单文件上传一致：
+        // remote 是完整目标路径，如 /data/mydir）。这里直接把它作为目标目录，
+        // 不能再取本地目录名拼一次，否则会多出一层同名目录（/data/mydir/mydir）。
+        let base_remote = remote_root.trim_end_matches('/').to_string();
 
         let mut files = Vec::new();
         local_walk(local_path.to_path_buf(), String::new(), &mut files).await?;

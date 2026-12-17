@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
+use tokio::net::lookup_host;
 
 // 全局单守护线程：mDNS 走 UDP 5353 组播，复用一个 daemon 避免每个连接都建 socket/抢端口。
 // 用 Option 包一层：初始化失败（端口被独占等）不 panic，回退系统解析即可。
@@ -54,7 +55,10 @@ pub fn cached_ip(host: &str) -> Option<IpAddr> {
 }
 
 /// 把 .local 主机名解析为 IP。非 .local 主机名返回 None（调用方走系统 DNS）。
-/// timeout_ms：mDNS 查询超时，通常 2~3 秒足够；外层再加少量缓冲防止 channel 异常不返回。
+/// timeout_ms：内置 mDNS 查询超时（mdns-sd 内部已按 1s/2s/4s 指数退避重发）。
+/// 内置查询失败则回退系统解析——这正是 ping xxx.local 走的路径，也是此前
+/// "必须先 ping 一次才能连"的症结：ping 的多轮探测让系统 mDNS 缓存建立，
+/// 而软件原来只会用一次系统 DNS、缓存未建立时便失败。
 pub async fn resolve_local(host: &str, timeout_ms: u64) -> Option<IpAddr> {
     let trimmed = host.trim().trim_end_matches('.');
     if trimmed.is_empty() || !trimmed.to_ascii_lowercase().ends_with(".local") {
@@ -66,12 +70,28 @@ pub async fn resolve_local(host: &str, timeout_ms: u64) -> Option<IpAddr> {
         return Some(cached);   // 本次运行已解析过：零延迟返回
     }
 
-    let d = daemon()?;
-
     // resolve_hostname 要求以点结尾的 FQDN：debian.local -> debian.local.
     // 先 trim 尾点再统一补一个，避免 debian.local. 变成 debian.local.local.
     let fqdn = format!("{trimmed}.");
-    let rx = match d.resolve_hostname(&fqdn, Some(timeout_ms)) {
+
+    // 第一轮：内置 mDNS 组播查询（内部自动指数退避重发）。
+    if let Some(ip) = mdns_query(&fqdn, timeout_ms).await {
+        cache().lock().unwrap().insert(key.clone(), ip);
+        return Some(ip);
+    }
+
+    // 兜底：系统解析（与 ping xxx.local 同路径，重试 3 次模拟 ping 的多次探测）。
+    if let Some(ip) = system_resolve(trimmed).await {
+        cache().lock().unwrap().insert(key, ip);
+        return Some(ip);
+    }
+    None
+}
+
+/// 单轮内置 mDNS 查询（daemon 全局复用）。命中立即返回，超时/异常返回 None。
+async fn mdns_query(fqdn: &str, timeout_ms: u64) -> Option<IpAddr> {
+    let d = daemon()?;
+    let rx = match d.resolve_hostname(fqdn, Some(timeout_ms)) {
         Ok(rx) => rx,
         Err(e) => {
             eprintln!("[mdns] 发起 {fqdn} 查询失败: {e}");
@@ -104,14 +124,25 @@ pub async fn resolve_local(host: &str, timeout_ms: u64) -> Option<IpAddr> {
         .ok()
         .flatten();
 
-    // 拿到地址就停掉这次查询；到点自然结束也无害（幂等）。
-    let _ = d.stop_resolve_hostname(&fqdn);
+    let _ = d.stop_resolve_hostname(fqdn);   // 拿到地址即停；到点自然结束也幂等
+    result
+}
 
-    // 解析成功写入进程内缓存；失败不缓存，下次连接会重试（设备可能刚上线）
-    if let Some(ip) = result {
-        cache().lock().unwrap().insert(key, ip);
-        Some(ip)
-    } else {
-        None
+/// 回退到操作系统解析（getaddrinfo）。与 `ping xxx.local` 走同一套系统名称解析，
+/// Windows 上若装有 Bonjour/mDNS Responder，系统能解析 .local；port 只是查询占位。
+/// 重试 3 次、间隔 1 秒——这正是 ping 默认行为（多次探测给 mDNS 组播响应留出时间），
+/// 系统缓存一旦建立即可命中，解决"必须先手动 ping 一次才能连"的问题。
+async fn system_resolve(host: &str) -> Option<IpAddr> {
+    for _ in 0..3 {
+        let result = tokio::time::timeout(Duration::from_secs(2), lookup_host((host, 0))).await;
+        if let Ok(Ok(addrs)) = result {
+            let mut ips: Vec<IpAddr> = addrs.map(|sa| sa.ip()).collect();
+            ips.sort_by_key(|ip| if ip.is_ipv4() { 0 } else { 1 });
+            if let Some(ip) = ips.into_iter().next() {
+                return Some(ip);
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
+    None
 }

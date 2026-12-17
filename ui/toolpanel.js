@@ -1138,3 +1138,478 @@ window.openFloatHexTool = function () {
   setup("f32", 32, 8);
   setup("f64", 64, 11);
 };
+
+// ---------- 时间戳转换（纯前端，Intl 时区，含夏令时） ----------
+// 时区偏移计算：把"某 UTC 时刻在该时区的本地字段"当作 UTC 反推偏移；日期→时间戳用
+// 两次迭代修正（guess → 偏移 → 再修正），覆盖夏令时切换时刻。
+function tsZoneOffsetMin(ms, tz) {
+  try {
+    const dtf = new Intl.DateTimeFormat("en-US", {
+      timeZone: tz, hourCycle: "h23",
+      year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", second: "2-digit",
+    });
+    const p = {};
+    for (const x of dtf.formatToParts(new Date(ms))) p[x.type] = +x.value;
+    const localAsUTC = Date.UTC(p.year, p.month - 1, p.day, p.hour % 24, p.minute, p.second);
+    return (localAsUTC - Math.floor(ms / 1000) * 1000) / 60000;
+  } catch { return 0; }
+}
+function tsFormatInZone(ms, tz) {
+  try {
+    const dtf = new Intl.DateTimeFormat("en-US", {
+      timeZone: tz, hourCycle: "h23",
+      year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", second: "2-digit",
+    });
+    const p = {};
+    for (const x of dtf.formatToParts(new Date(ms))) p[x.type] = x.value;
+    const hh = String(+p.hour % 24).padStart(2, "0");
+    return `${p.year}-${p.month}-${p.day} ${hh}:${p.minute}:${p.second}`;
+  } catch { return null; }
+}
+function tsStampToDate(text, unit, tz) {
+  const n = Number(String(text || "").trim());
+  if (!Number.isFinite(n)) return null;
+  const ms = unit === "s" ? n * 1000 : n;
+  if (Math.abs(ms) > 8.64e15) return null;
+  return tsFormatInZone(ms, tz);
+}
+function tsDateToStamp(text, unit, tz) {
+  const m = String(text || "").trim().match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?/);
+  if (!m) return null;
+  const y = +m[1], mo = +m[2], d = +m[3], h = +(m[4] || 0), mi = +(m[5] || 0), se = +(m[6] || 0);
+  const guess = Date.UTC(y, mo - 1, d, h, mi, se);
+  const t1 = guess - tsZoneOffsetMin(guess, tz) * 60000;
+  const t2 = guess - tsZoneOffsetMin(t1, tz) * 60000;   // 二次修正夏令时
+  return unit === "s" ? Math.floor(t2 / 1000) : t2;
+}
+const TS_ZONES = [
+  ["Asia/Shanghai", "Asia/Shanghai (UTC+8)"],
+  ["UTC", "UTC"],
+  ["Asia/Tokyo", "Asia/Tokyo (UTC+9)"],
+  ["Asia/Seoul", "Asia/Seoul (UTC+9)"],
+  ["Asia/Singapore", "Asia/Singapore (UTC+8)"],
+  ["Asia/Dubai", "Asia/Dubai (UTC+4)"],
+  ["Europe/London", "Europe/London"],
+  ["Europe/Berlin", "Europe/Berlin"],
+  ["America/New_York", "America/New_York"],
+  ["America/Los_Angeles", "America/Los_Angeles"],
+  ["Australia/Sydney", "Australia/Sydney"],
+];
+function tsZoneOptions(sel) {
+  return TS_ZONES.map(([v, l]) => `<option value="${v}"${v === sel ? " selected" : ""}>${l}</option>`).join("");
+}
+
+let tsClockTimer = null, tsClockPaused = false, tsClockUnit = "s";
+window.openTimestampTool = function () {
+  document.querySelectorAll(".menu-drop").forEach((d) => (d.hidden = true));
+  if (!reopenTool("timestamp", "时间戳转换", refreshTsClock)) return;
+  const html = `
+    <div class="ts-clock">
+      <div>
+        <div class="ts-clock-label">当前时间戳</div>
+        <div class="ts-clock-val"><span id="tsc-num">—</span><span class="ts-tag" id="tsc-unit">秒</span></div>
+      </div>
+      <div class="ts-clock-btns">
+        <button type="button" class="btn" id="tsc-switch">🔄 切换单位</button>
+        <button type="button" class="btn" id="tsc-copy">📋 复制</button>
+        <button type="button" class="btn ts-danger" id="tsc-pause">⏸ 暂停</button>
+      </div>
+    </div>
+    <div class="tp-tabs">
+      <button type="button" class="tp-tab active" data-tab="single">单个转换</button>
+      <button type="button" class="tp-tab" data-tab="batch">批量转换</button>
+    </div>
+    <div class="tp-pane" data-pane="single">
+      <div class="ts-sec">
+        <h3>🕐 时间戳转日期时间</h3>
+        <div class="tp-row">
+          <label>时间戳</label>
+          <div class="tp-cell">
+            <input type="text" id="tsa-in" placeholder="如 1797399216" />
+            <select id="tsa-unit" class="tp-sel"><option value="s">秒 (s)</option><option value="ms">毫秒 (ms)</option></select>
+            <select id="tsa-tz" class="tp-sel">${tsZoneOptions("Asia/Shanghai")}</select>
+            <button type="button" class="btn" id="tsa-fill">⚡ 填入当前</button>
+            <button type="button" class="btn primary" id="tsa-run">转换</button>
+          </div>
+        </div>
+        <div class="tp-row">
+          <label>转换结果</label>
+          <div class="tp-cell">
+            <input type="text" id="tsa-out" readonly />
+            <button type="button" class="btn tp-copy" data-target="tsa-out">📋 复制</button>
+          </div>
+        </div>
+      </div>
+      <div class="ts-sec">
+        <h3>📅 日期时间转时间戳</h3>
+        <div class="tp-row">
+          <label>日期时间</label>
+          <div class="tp-cell">
+            <input type="text" id="tsb-in" placeholder="2026-12-16 13:33:36（也支持仅日期）" />
+            <select id="tsb-tz" class="tp-sel">${tsZoneOptions("Asia/Shanghai")}</select>
+            <button type="button" class="btn primary" id="tsb-run">转换</button>
+          </div>
+        </div>
+        <div class="tp-row">
+          <label>转换结果</label>
+          <div class="tp-cell">
+            <input type="text" id="tsb-out" readonly />
+            <select id="tsb-unit" class="tp-sel"><option value="s">秒 (s)</option><option value="ms">毫秒 (ms)</option></select>
+            <button type="button" class="btn tp-copy" data-target="tsb-out">📋 复制</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="tp-pane" data-pane="batch" hidden>
+      <div class="ts-sec">
+        <h3>📋 批量转换（每行一条）</h3>
+        <div class="tp-row">
+          <label>方向 / 单位 / 时区</label>
+          <div class="tp-cell">
+            <select id="tsm-dir" class="tp-sel">
+              <option value="s2d">时间戳 → 日期时间</option>
+              <option value="d2s">日期时间 → 时间戳</option>
+            </select>
+            <select id="tsm-unit" class="tp-sel"><option value="s">秒 (s)</option><option value="ms">毫秒 (ms)</option></select>
+            <select id="tsm-tz" class="tp-sel">${tsZoneOptions("Asia/Shanghai")}</select>
+          </div>
+        </div>
+        <div class="tp-row"><label>输入</label><div class="tp-cell"><textarea id="tsm-in" class="tp-area tp-mono" placeholder="每行一个时间戳或日期时间，空行忽略"></textarea></div></div>
+        <div class="tp-row"><label>输出</label><div class="tp-cell"><textarea id="tsm-out" class="tp-area tp-mono" readonly></textarea></div></div>
+        <div class="tp-actions">
+          <button type="button" class="btn primary" id="tsm-run">批量转换</button>
+          <button type="button" class="btn tp-copy" data-target="tsm-out">📋 复制结果</button>
+        </div>
+      </div>
+    </div>
+    <div class="tp-hint ts-hint">时区遵循 IANA 规则，自动处理夏令时；「时间戳→日期」与「日期→时间戳」在同一时区下可精确互转。</div>
+    <div class="tp-err" hidden></div>`;
+  uiDialog({ title: "时间戳转换", html, okText: "关闭", fluid: true, sticky: "timestamp" }).then(() => {
+    if (tsClockTimer) { clearInterval(tsClockTimer); tsClockTimer = null; }
+  });
+  const body = $("modal-body"), err = () => body.querySelector(".tp-err");
+  bindTpTabs(body);
+  body.querySelectorAll(".tp-copy").forEach((b) => {
+    b.onclick = async () => { await invoke("clipboard_write", { text: $(b.dataset.target).value }).catch(() => {}); };
+  });
+  // 当前时间戳时钟
+  function refreshTsClock() {
+    if (tsClockPaused) return;
+    const el = $("tsc-num");
+    if (!el) return;
+    const now = Date.now();
+    el.textContent = tsClockUnit === "s" ? String(Math.floor(now / 1000)) : String(now);
+  }
+  $("tsc-switch").onclick = () => {
+    tsClockUnit = tsClockUnit === "s" ? "ms" : "s";
+    $("tsc-unit").textContent = tsClockUnit === "s" ? "秒" : "毫秒";
+    refreshTsClock();
+  };
+  $("tsc-copy").onclick = async () => { await invoke("clipboard_write", { text: $("tsc-num").textContent }).catch(() => {}); };
+  $("tsc-pause").onclick = () => {
+    tsClockPaused = !tsClockPaused;
+    $("tsc-pause").textContent = tsClockPaused ? "▶ 继续" : "⏸ 暂停";
+    $("tsc-pause").classList.toggle("ts-danger", !tsClockPaused);
+    refreshTsClock();
+  };
+  if (tsClockTimer) clearInterval(tsClockTimer);
+  tsClockTimer = setInterval(refreshTsClock, 250);
+  refreshTsClock();
+  // 单个：时间戳 → 日期
+  $("tsa-fill").onclick = () => {
+    const now = Date.now();
+    $("tsa-in").value = tsClockUnit === "s" ? String(Math.floor(now / 1000)) : String(now);
+    $("tsa-unit").value = tsClockUnit;
+  };
+  $("tsa-run").onclick = () => {
+    const r = tsStampToDate($("tsa-in").value, $("tsa-unit").value, $("tsa-tz").value);
+    if (r === null) { tpErr(err, "时间戳无效（请输入纯数字）"); return; }
+    $("tsa-out").value = r; tpErr(err, "");
+  };
+  // 单个：日期 → 时间戳
+  $("tsb-run").onclick = () => {
+    const r = tsDateToStamp($("tsb-in").value, $("tsb-unit").value, $("tsb-tz").value);
+    if (r === null) { tpErr(err, "日期格式无效（如 2026-12-16 13:33:36）"); return; }
+    $("tsb-out").value = String(r); tpErr(err, "");
+  };
+  // 批量
+  $("tsm-run").onclick = () => {
+    const dir = $("tsm-dir").value, unit = $("tsm-unit").value, tz = $("tsm-tz").value;
+    const lines = $("tsm-in").value.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+    const out = lines.map((line) => {
+      const r = dir === "s2d" ? tsStampToDate(line, unit, tz) : tsDateToStamp(line, unit, tz);
+      return r === null ? `${line}  ← 无效` : String(r);
+    });
+    $("tsm-out").value = out.join("\n");
+    tpErr(err, "");
+  };
+};
+
+// ---------- 程序员计算器（BigInt，支持 64 位） ----------
+function pcMask(bits) { return (1n << BigInt(bits)) - 1n; }
+function pcSigned(v, bits) {
+  const half = 1n << BigInt(bits - 1);
+  return v >= half ? v - (1n << BigInt(bits)) : v;
+}
+// 任意 2~36 进制字符串 → BigInt（手写解析，避免 Number 丢 64 位精度）
+function pcParseRadix(s, radix) {
+  let t = String(s || "").trim().replace(/[\s_]/g, "").replace(/^0[xob]/i, "");
+  if (!t) return null;
+  let neg = false;
+  if (t[0] === "-") { neg = true; t = t.slice(1); }
+  if (!t) return null;
+  const chars = "0123456789abcdefghijklmnopqrstuvwxyz";
+  let v = 0n;
+  const base = BigInt(radix);
+  for (const ch of t.toLowerCase()) {
+    const d = chars.indexOf(ch);
+    if (d < 0 || d >= radix) return null;
+    v = v * base + BigInt(d);
+  }
+  return neg ? -v : v;
+}
+function pcGroupBin(s) {
+  const g = [];
+  for (let i = s.length; i > 0; i -= 4) g.unshift(s.slice(Math.max(0, i - 4), i));
+  return g.join(" ");
+}
+function pcApply(a, op, b) {
+  switch (op) {
+    case "+": return a + b;
+    case "-": return a - b;
+    case "*": return a * b;
+    case "/": return b === 0n ? a : a / b;
+    case "&": return a & b;
+    case "|": return a | b;
+    case "^": return a ^ b;
+    case "NAND": return ~(a & b);
+    case "NOR": return ~(a | b);
+    case "%": return b === 0n ? a : a % b;
+    case "<<": return a << (b & 63n);
+    case ">>": return a >> (b & 63n);
+    default: return b;
+  }
+}
+
+const PC = { val: 0n, bits: 32, base: 16, acc: null, op: null, fresh: true, input: "", keyBound: false };
+const PC_KEY_ROWS = [
+  ["AND", "OR", "XOR", "NOT", "LSH", "RSH"],
+  ["NAND", "NOR", "MOD", "CE", "C", "⌫"],
+  ["A", "B", "7", "8", "9", "÷"],
+  ["C", "D", "4", "5", "6", "×"],
+  ["E", "F", "1", "2", "3", "−"],
+];
+const PC_CONV = [
+  ["16", "HEX", "十六进制"], ["10", "DEC", "十进制（有符号）"], ["100", "UDEC", "无符号十进制"],
+  ["8", "OCT", "八进制"], ["2", "BIN", "二进制"], ["3", "B3", "三进制"],
+  ["32", "B32", "三十二进制"], ["36", "B36", "三十六进制"],
+];
+
+window.openProgrammerCalcTool = function () {
+  document.querySelectorAll(".menu-drop").forEach((d) => (d.hidden = true));
+  if (!reopenTool("pcalc", "程序员计算器", pcRenderAll)) return;
+
+  const convHtml = PC_CONV.map(([k, name, sub]) =>
+    `<div class="pc-conv-row"><div class="pc-conv-label"><b>${name}</b><span>${sub}</span></div>` +
+    `<input type="text" id="pc-f-${k}" class="tp-mono" spellcheck="false" />` +
+    `<button type="button" class="btn tp-copy" data-target="pc-f-${k}">复制</button></div>`).join("");
+  const keyHtml = PC_KEY_ROWS.map((row) =>
+    `<div class="pc-keyrow">` + row.map((k) => {
+      const cls = /^[0-9A-F]$/.test(k) ? "pc-num" : "pc-op";
+      return `<button type="button" class="btn pc-key ${cls}" data-key="${k}">${k}</button>`;
+    }).join("") + `</div>`).join("");
+
+  const html = `
+    <div class="pc-wrap">
+      <div class="pc-left">
+        <div class="pc-display"><div class="pc-val" id="pc-val">0</div><div class="pc-meta" id="pc-meta">HEX · 32 位有符号</div></div>
+        <div class="pc-tabs" id="pc-base-tabs">
+          <button type="button" class="pc-tab active" data-base="16">HEX</button>
+          <button type="button" class="pc-tab" data-base="10">DEC</button>
+          <button type="button" class="pc-tab" data-base="8">OCT</button>
+          <button type="button" class="pc-tab" data-base="2">BIN</button>
+        </div>
+        <div class="pc-tabs pc-wtabs" id="pc-width-tabs">
+          <button type="button" class="pc-tab" data-bits="8">BYTE</button>
+          <button type="button" class="pc-tab" data-bits="16">WORD</button>
+          <button type="button" class="pc-tab active" data-bits="32">DWORD</button>
+          <button type="button" class="pc-tab" data-bits="64">QWORD</button>
+        </div>
+        <div class="pc-keys">${keyHtml}
+          <div class="pc-keyrow">
+            <button type="button" class="btn pc-key pc-op" data-key="±">±</button>
+            <button type="button" class="btn pc-key pc-num" data-key="0">0</button>
+            <button type="button" class="btn pc-key pc-eq" data-key="=" style="flex:2">=</button>
+            <button type="button" class="btn pc-key pc-op" data-key="+">+</button>
+          </div>
+        </div>
+        <div class="pc-hint">支持键盘：数字和 A–F、+ − × ÷ 运算、&amp; | ^ 位运算、&lt; &gt; 移位、~ 取反、Enter 计算、Esc 清除。按位宽截断，有符号数用补码。</div>
+      </div>
+      <div class="pc-right">
+        <div class="pc-stitle">进制转换 <span>在任意一栏输入或粘贴，其余各栏同步换算</span></div>
+        ${convHtml}
+        <div class="pc-note">十进制按有符号数显示，负数在其他进制中以补码表示。B32 / B36 与 JavaScript 的 toString(32) / toString(36) 一致（数字 + 字母的位权计数，不是 Base32 编码）。</div>
+        <div class="pc-stitle pc-bits-title">位显示 <span id="pc-bits-desc">32 位 · 点击任意位可翻转</span></div>
+        <div class="pc-bits" id="pc-bits"></div>
+        <div class="pc-note">橙色下划线标出的是最高位（符号位）。</div>
+      </div>
+    </div>
+    <div class="tp-err" hidden></div>`;
+  uiDialog({ title: "程序员计算器", html, okText: "关闭", fluid: true, sticky: "pcalc", width: 1040 });
+  const body = $("modal-body"), err = () => body.querySelector(".tp-err");
+
+  body.querySelectorAll(".tp-copy").forEach((b) => {
+    b.onclick = async () => { await invoke("clipboard_write", { text: $(b.dataset.target).value }).catch(() => {}); };
+  });
+
+  function pcRenderAll() {
+    const mask = pcMask(PC.bits);
+    PC.val &= mask;
+    const bn = { 16: "HEX", 10: "DEC", 8: "OCT", 2: "BIN" }[PC.base];
+    let disp = PC.base === 16 ? PC.val.toString(16).toUpperCase().padStart(PC.bits / 4, "0")
+      : PC.base === 10 ? pcSigned(PC.val, PC.bits).toString()
+      : PC.base === 8 ? PC.val.toString(8).padStart(Math.ceil(PC.bits / 3), "0")
+      : PC.val.toString(2).padStart(PC.bits, "0");
+    $("pc-val").textContent = disp;
+    $("pc-meta").textContent = `${bn} · ${PC.bits} 位有符号`;
+    const conv = {
+      16: PC.val.toString(16).toUpperCase(),
+      10: pcSigned(PC.val, PC.bits).toString(),
+      100: PC.val.toString(),
+      8: PC.val.toString(8),
+      2: pcGroupBin(PC.val.toString(2)),
+      3: PC.val.toString(3),
+      32: PC.val.toString(32).toUpperCase(),
+      36: PC.val.toString(36).toUpperCase(),
+    };
+    for (const k of Object.keys(conv)) {
+      const el = $(`pc-f-${k}`);
+      if (el && document.activeElement !== el) el.value = conv[k];
+    }
+    document.querySelectorAll("#pc-base-tabs .pc-tab").forEach((b) => b.classList.toggle("active", +b.dataset.base === PC.base));
+    document.querySelectorAll("#pc-width-tabs .pc-tab").forEach((b) => b.classList.toggle("active", +b.dataset.bits === PC.bits));
+    $("pc-bits-desc").textContent = `${PC.bits} 位 · 点击任意位可翻转`;
+    const bitsBox = $("pc-bits");
+    let bh = "";
+    for (let r = 0; r < Math.ceil(PC.bits / 16); r++) {
+      const start = PC.bits - 1 - r * 16;
+      bh += `<div class="pc-bit-row"><span class="pc-bit-idx">${start}</span>`;
+      for (let j = 0; j < 16 && start - j >= 0; j++) {
+        const bit = start - j;
+        const on = (PC.val >> BigInt(bit)) & 1n;
+        bh += `<button type="button" class="pc-bit${on ? " on" : ""}${bit === PC.bits - 1 ? " sign" : ""}" data-bit="${bit}">${on}</button>`;
+      }
+      bh += `<span class="pc-bit-idx">${Math.max(0, start - 15)}</span></div>`;
+    }
+    bitsBox.innerHTML = bh;
+    bitsBox.querySelectorAll(".pc-bit").forEach((btn) => {
+      btn.onclick = () => {
+        PC.val ^= (1n << BigInt(btn.dataset.bit));
+        PC.val &= pcMask(PC.bits);
+        PC.fresh = true; PC.input = ""; PC.acc = null; PC.op = null;
+        pcRenderAll();
+      };
+    });
+  }
+
+  function pcPushDigit(d) {
+    d = d.toUpperCase();
+    const ok = PC.base === 16 ? /^[0-9A-F]$/ : PC.base === 10 ? /^[0-9]$/ : PC.base === 8 ? /^[0-7]$/ : /^[01]$/;
+    if (!ok.test(d)) return;
+    if (PC.fresh) { PC.input = d; PC.fresh = false; }
+    else { PC.input += d; if (PC.input.length > 24) PC.input = PC.input.slice(1); }
+    const v = pcParseRadix(PC.input, PC.base);
+    if (v !== null) { PC.val = v & pcMask(PC.bits); pcRenderAll(); }
+  }
+  function pcOp(op) {
+    if (PC.acc !== null && !PC.fresh) PC.val = pcApply(PC.acc, PC.op, PC.val) & pcMask(PC.bits);
+    PC.acc = PC.val; PC.op = op; PC.fresh = true; PC.input = "";
+    pcRenderAll();
+  }
+  function pcEquals() {
+    if (PC.acc !== null && PC.op) {
+      PC.val = pcApply(PC.acc, PC.op, PC.val) & pcMask(PC.bits);
+      PC.acc = null; PC.op = null; PC.fresh = true; PC.input = "";
+      pcRenderAll();
+    }
+  }
+  function pcUnary(kind) {
+    PC.val = (kind === "NOT" ? ~PC.val : -PC.val) & pcMask(PC.bits);
+    PC.fresh = true; PC.input = "";
+    pcRenderAll();
+  }
+  function pcBackspace() {
+    if (PC.fresh || !PC.input) PC.val = 0n;
+    else {
+      PC.input = PC.input.slice(0, -1);
+      if (!PC.input) { PC.val = 0n; PC.fresh = true; }
+      else { const v = pcParseRadix(PC.input, PC.base); if (v !== null) PC.val = v & pcMask(PC.bits); }
+    }
+    pcRenderAll();
+  }
+  function pcClear(all) {
+    PC.input = ""; PC.fresh = true; PC.val = 0n;
+    if (all) { PC.acc = null; PC.op = null; }
+    pcRenderAll();
+  }
+  // 键位分派
+  const KEYMAP = {
+    AND: "&", OR: "|", XOR: "^", NAND: "NAND", NOR: "NOR", MOD: "%", LSH: "<<", RSH: ">>",
+    "÷": "/", "×": "*", "−": "-", "+": "+",
+  };
+  function pcPress(k) {
+    if (/^[0-9A-F]$/.test(k)) return pcPushDigit(k);
+    if (k === "=") return pcEquals();
+    if (k === "NOT") return pcUnary("NOT");
+    if (k === "±") return pcUnary("NEG");
+    if (k === "CE") return pcClear(false);
+    if (k === "C") return pcClear(true);
+    if (k === "⌫") return pcBackspace();
+    if (KEYMAP[k]) return pcOp(KEYMAP[k]);
+    if (k === "~") return pcUnary("NOT");
+  }
+  body.querySelectorAll(".pc-key").forEach((b) => { b.onclick = () => pcPress(b.dataset.key); });
+  body.querySelectorAll("#pc-base-tabs .pc-tab").forEach((b) => {
+    b.onclick = () => { PC.base = +b.dataset.base; PC.fresh = true; PC.input = ""; pcRenderAll(); };
+  });
+  body.querySelectorAll("#pc-width-tabs .pc-tab").forEach((b) => {
+    b.onclick = () => { PC.bits = +b.dataset.bits; PC.val &= pcMask(PC.bits); PC.fresh = true; PC.input = ""; pcRenderAll(); };
+  });
+  // 进制栏输入 → 反向同步（跳过当前正在输入的栏）
+  for (const [k] of PC_CONV) {
+    const el = $(`pc-f-${k}`);
+    el.oninput = () => {
+      const radix = k === "100" ? 10 : +k;
+      let v = pcParseRadix(el.value, radix);
+      if (v === null) return;
+      PC.val = v & pcMask(PC.bits);
+      PC.fresh = true; PC.input = ""; PC.acc = null; PC.op = null;
+      pcRenderAll();
+      el.value = k === "10" ? pcSigned(PC.val, PC.bits).toString()
+        : k === "100" ? PC.val.toString() : el.value;
+    };
+  }
+
+  // 键盘监听：只绑定一次，handler 内依据 sticky 标记判断是否生效（关闭自动失效、重开自动恢复）
+  if (!PC.keyBound) {
+    PC.keyBound = true;
+    document.addEventListener("keydown", (e) => {
+      const mb = $("modal-body");
+      if (!mb || mb.dataset.sticky !== "pcalc") return;
+      const ae = document.activeElement;
+      if (ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA")) return;
+      const k = e.key;
+      const map = { "/": "÷", "*": "×", "-": "−", "&": "AND", "|": "OR", "^": "XOR", "<": "LSH", ">": "RSH", "~": "NOT", "%": "MOD" };
+      if (/^[0-9a-fA-F]$/.test(k) || map[k] || ["+", "Enter", "Escape", "Backspace", "="].includes(k)) {
+        e.preventDefault();
+        if (k === "Enter") pcEquals();
+        else if (k === "Escape") pcClear(true);
+        else if (k === "Backspace") pcBackspace();
+        else pcPress(map[k] || k);
+      }
+    });
+  }
+  pcRenderAll();
+};

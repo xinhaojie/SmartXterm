@@ -186,8 +186,10 @@ function kwSgrFg(ps, prev) {
 }
 
 // 状态机处理一块输出：拆转义序列（CSI/OSC/双字符）、跟踪前景色与备用屏状态，
-// 文本段按当前状态决定是否染色；返回 { out, tail }
-function kwProcess(s, text, force) {
+// 文本段按当前状态决定是否染色；返回 { out, tail }。
+// noHold：跳过尾部关键词片段暂存——交互回显（小帧）必须全量即时显示，
+// 否则快打字时每帧末尾的字母/数字都被暂存 40ms，表现为"输入不跟手"。
+function kwProcess(s, text, force, noHold) {
   const st = s.kw || (s.kw = { fg: false, alt: false });
   let out = "", i = 0, runStart = 0, escIncomplete = false;
   const n = text.length;
@@ -240,7 +242,7 @@ function kwProcess(s, text, force) {
     if (force) { out += tail; tail = ""; }  // 兜底冲刷：40ms 无后续，不完整转义原样输出
   } else {
     let frag = "";
-    if (!force && kwPrefOn) {   // 可能是"被截断的关键词/IP 前缀"的尾部片段
+    if (!force && !noHold && kwPrefOn) {   // 可能是"被截断的关键词/IP 前缀"的尾部片段
       const m = text.slice(runStart).match(/[A-Za-z]+$|\d{1,3}(?:\.\d{0,3}){0,3}\.?$/);
       if (m) {
         const f = m[0];
@@ -255,11 +257,13 @@ function kwProcess(s, text, force) {
   return { out, tail };
 }
 
-// ssh-data 写入前过滤入口：合并上一帧尾缓冲，处理，尾缓冲挂 40ms 兜底定时器
+// ssh-data 写入前过滤入口：合并上一帧尾缓冲，处理，尾缓冲挂 40ms 兜底定时器。
+// 小帧（<256 字符，交互回显/tab 补全特征）跳过关键词尾部暂存，全量即时显示；
+// 大帧（日志洪流）保留暂存——帧间隔通常 <16ms，下一帧会立即拼全，无感。
 function kwFilter(s, text) {
   const pend = s.kwTail || "";
   if (pend) { s.kwTail = ""; clearTimeout(s.kwTimer); s.kwTimer = null; }
-  const { out, tail } = kwProcess(s, pend + text, false);
+  const { out, tail } = kwProcess(s, pend + text, false, text.length < 256);
   if (tail) {
     s.kwTail = tail;
     s.kwTimer = setTimeout(() => {
@@ -271,6 +275,33 @@ function kwFilter(s, text) {
     }, 40);
   }
   return out;
+}
+
+// ssh-data 写入终端：只在 cd 跟随校准窗口活跃时才挂写入回调。
+// 每次 write 都挂回调会在数据洪流时创建大量闭包、且回调里读屏幕缓冲
+// （buffer.active + translateToString），是滚动/输出卡顿的隐性开销。
+function writeTerm(s, data) {
+  const t = ensureTerm(s);
+  // 快速路径（绝大多数）：用户在底部、且无 cd 校准 → 直接 write，不挂回调。
+  // 只有"翻历史中"或"cd 校准窗口"才需要写后回调，避免数据洪流时海量闭包开销。
+  const needCal = s.cdWatch && s.cdWatch.active && !s.closed && !s.local && !s.serial;
+  const b = t.buffer && t.buffer.active;
+  let keepView = 0;
+  if (b && b.viewportY !== undefined && b.baseY !== undefined && b.viewportY < b.baseY) {
+    keepView = b.baseY - b.viewportY;   // 正在向上翻历史：距底部的行数
+  }
+  if (keepView === 0 && !needCal) { t.write(data); return; }
+
+  t.write(data, () => {
+    // 视口保护：scrollback 溢出 trim 旧行会让视口突变（"卡一下跳到顶"），
+    // 写入后按原来的"距底部行数"还原，保持用户正在看的位置不动。
+    if (keepView > 0 && t.buffer && t.buffer.active) {
+      const nb = t.buffer.active;
+      const target = Math.max(0, nb.baseY - keepView);
+      if (nb.viewportY !== target) { try { t.scrollToLine(target); } catch (_) {} }
+    }
+    if (needCal) calibrateCdFromScreen(s);
+  });
 }
 
 // 无转义序列的纯文本写入（信息行等）：跟随关键词高亮偏好与备用屏状态。
@@ -331,14 +362,38 @@ listen("ssh-data", (e) => {
   const s = sessions.get(e.payload.id);
   if (!s) return;
   const text = s.dec.decode(b64ToBytes(e.payload.data), { stream: true });
+
+  // 配色注入回显吞噬：注入命令是前端发出的，其 tty 回显与发送内容逐字符相同；
+  // 缓冲匹配到完整命令后整段吞掉（静默执行），只渲染其后的正常输出；
+  // 1.5 秒未匹配（网络分帧异常等）则放弃吞噬、照常显示，兜底不丢数据
+  if (s.injectEcho) {
+    const ie = s.injectEcho;
+    if (Date.now() - ie.since > 1500) {
+      s.injectEcho = null;
+      ensureTerm(s).write(kwFilter(s, ie.buf), () => calibrateCdFromScreen(s));
+      logAppend(s, stripAnsi(ie.buf));
+    } else {
+      ie.buf += text;
+      const i = ie.buf.indexOf(ie.cmd);
+      if (i !== -1) {
+        const rest = ie.buf.slice(i + ie.cmd.length);
+        s.injectEcho = null;
+        if (rest) {
+          const plain = stripAnsi(rest);
+          if (s.cdProbe) collectPwdProbe(s, plain);
+          ensureTerm(s).write(kwFilter(s, rest), () => calibrateCdFromScreen(s));
+          logAppend(s, plain);
+        }
+      }
+      return;   // 等待/吞噬期间不渲染
+    }
+  }
+
   if (zmFilter(s, text)) return;   // ZMODEM 帧流：吞掉不渲染，防乱码卡死
   const plain = stripAnsi(text);
   // 第 3 层 pwd 兜底：cd 后若提示符提不到路径，会发一条带标记的命令，从回显里抓绝对路径
   if (s.cdProbe) collectPwdProbe(s, plain);
-  ensureTerm(s).write(kwFilter(s, text), () => {
-    // 第 2 层：数据真正写入屏幕缓冲后，尝试从最新提示符行提取真实 cwd 校准 SFTP 目录
-    calibrateCdFromScreen(s);
-  });
+  writeTerm(s, kwFilter(s, text));   // cd 校准窗口内才挂写入回调
   logAppend(s, plain);
 });
 
@@ -363,6 +418,7 @@ listen("ssh-closed", (e) => {
   if (s) {
     s.closed = true;
     if (s.zm) { clearTimeout(s.zmTimer); s.zmTimer = null; s.zm = null; }   // 清理 ZMODEM 过滤态
+    s.injectEcho = null;   // 清理配色注入回显吞噬态
     showReconnectHint(s);
   }
   invoke("sysmon_stop", { id: e.payload.id }).catch(() => {});
@@ -642,7 +698,35 @@ function renderSysbar(s) {
 
 const XTermCtor = window.Terminal;
 const FitAddonCtor = window.FitAddon && window.FitAddon.FitAddon;
+const WebglAddonCtor = window.WebglAddon;   // WebGL 渲染器（GPU 加速，DOM 渲染器在大量输出/滚动时卡顿）
 const XTERM_SCROLLBACK = 2000;   // 回滚行数上限（终端内存主要开销项）
+
+// WebGL 渲染器可用性：只在首次加载时探测一次。WebView2 若禁用 GPU/软件渲染会失败，
+// 则全程使用默认 DOM 渲染器（功能不变，只是性能差一些）。
+let webglAvailable = null;
+function canUseWebgl() {
+  if (webglAvailable !== null) return webglAvailable;
+  webglAvailable = false;
+  if (!WebglAddonCtor) return false;
+  try {
+    const cv = document.createElement("canvas");
+    webglAvailable = !!(cv.getContext("webgl2") || cv.getContext("webgl"));
+  } catch { webglAvailable = false; }
+  return webglAvailable;
+}
+
+// 给会话挂载 WebGL 渲染器：t.open 之后调用；失败静默回退 DOM。
+function attachWebgl(s) {
+  const t = s.term;
+  if (!t || s.webgl || !canUseWebgl()) return;
+  try {
+    const addon = new WebglAddonCtor();
+    // 上下文丢失（GPU 重置/驱动切换）：卸载回退 DOM，避免终端黑屏
+    if (addon.onContextLoss) addon.onContextLoss(() => { try { addon.dispose(); } catch (_) {} s.webgl = null; });
+    t.loadAddon(addon);
+    s.webgl = addon;
+  } catch (_) { s.webgl = null; }
+}
 
 // 外观状态：由「终端外观」设置驱动；null = 跟随亮/暗主题默认值
 let termThemeOverride = null;    // { background, foreground }
@@ -707,7 +791,7 @@ function termWidth(str) {
 }
 
 // 软件版本号：初始化时由后端 app_version 覆盖为准确值；默认值仅用于后端尚未返回的极早时刻
-let APP_VERSION = "2.3.0";
+let APP_VERSION = "2.5.0";
 
 // SmartXterm 欢迎框（MobaXterm 风格）：ASCII 方框 + 居中标题 + 缩进条目 + 绿色标记 + 蓝色链接。
 // 尺寸：框总宽 72 列，终端里左右各留 4 列（4 + 72 + 4 = 80，与终端最小 80 列一一对应）。
@@ -776,6 +860,7 @@ function ensureTerm(s) {
     t.loadAddon(s.fit);
   }
   t.open(box);
+  attachWebgl(s);   // GPU 渲染（失败自动回退 DOM）
   if (s.welcome) t.write(s.welcome);
   // 键盘拦截：Ctrl+C 复制所选（无选中则放行发 ^C）、Ctrl+V 走后端剪贴板粘贴；其余交给 xterm
   t.attachCustomKeyEventHandler((ev) => {
@@ -3526,6 +3611,11 @@ function refreshToolBadges() {
     grp(FILE_TOOLS, "mg-fs-dot");
     grp(["tcpudp", "netserial"], "mg-net-dot");
     grp(["modbus-tcp-server", "modbus-rtu-slave"], "mg-proto-dot");
+    // 快捷按钮的运行绿点（无分组点，逐服务同步）
+    for (const kind of [...FILE_TOOLS, "tcpudp", "netserial", "modbus-tcp-server", "modbus-rtu-slave"]) {
+      const qd = $("qt-dot-" + kind);
+      if (qd) qd.hidden = !toolStatusCache[kind] || !toolStatusCache[kind].running;
+    }
   }).catch(() => {});
 }
 
@@ -3946,13 +4036,25 @@ document.addEventListener("click", () => {
 
 // 菜单栏时钟：本地系统时间，每秒刷新（年月日 时分秒）
 function updateClock() {
-  // 弹窗遮住了菜单栏，期间跳过 DOM 写入，避免打字时每秒一次无谓重绘
+  // 弹窗遮住了界面，期间跳过 DOM 写入，避免打字时每秒一次无谓重绘
   const mask = document.getElementById("modal-mask");
   if (mask && !mask.hidden) return;
   const d = new Date();
   const p = (n) => String(n).padStart(2, "0");
-  const el = document.getElementById("clock-text");
-  if (el) el.textContent = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  // 侧边栏翻页时钟：逐块更新，仅当数字变化时才触发翻页动画
+  const vals = { mm: p(d.getMonth() + 1), dd: p(d.getDate()), hh: p(d.getHours()), mi: p(d.getMinutes()), ss: p(d.getSeconds()) };
+  document.querySelectorAll("#side-clock .flip-unit").forEach((u) => {
+    const v = vals[u.dataset.unit];
+    if (!v || u.dataset.val === v) return;
+    u.dataset.val = v;
+    u.querySelector(".flip-half.up b").textContent = v;
+    u.querySelector(".flip-half.down b").textContent = v;
+    u.classList.remove("flip");
+    void u.offsetWidth;   // 强制重排：确保连续变化时动画能重新播放
+    u.classList.add("flip");
+  });
+  const wk = document.getElementById("clock-week");
+  if (wk) wk.textContent = "日一二三四五六"[d.getDay()];
 }
 updateClock();
 setInterval(updateClock, 1000);
@@ -4111,12 +4213,15 @@ function injectServerColors(s) {
   if (!s || s.local || s.serial || s.closed || !colorInjectOn()) return;
   if (s.colorInjected) return;
   s.colorInjected = true;
-  // 延迟发送：等登录提示 / motd 先输出完，注入命令的回显排在欢迎内容之后
+  // 延迟发送：等登录提示 / motd 先输出完
   setTimeout(() => {
     if (s.closed) return;
+    const cmd = buildColorInjectCmd();
     ensureTerm(s).write(kwPlain(s,
       "\r\n\x1b[90m[SmartXterm] 已注入服务器配色（彩色 ls/grep/diff/ip 等命令与提示符）：仅当前会话生效，不影响设备配置；如需关闭可在「选项 → 终端外观」取消勾选\x1b[0m\r\n"));
-    invoke("ssh_send", { id: s.id, data: buildColorInjectCmd() + "\r" }).catch(() => {});
+    // 静默执行：命令回显由前端在 ssh-data 里缓冲匹配后吞掉（见 ssh-data 的 injectEcho 分支）
+    s.injectEcho = { cmd, buf: "", since: Date.now() };
+    invoke("ssh_send", { id: s.id, data: cmd + "\r" }).catch(() => { s.injectEcho = null; });
   }, 1200);
 }
 
@@ -4304,6 +4409,9 @@ function uiDialog(opts) {
     if (oldSticky && oldSticky !== stickyKey) saveToolSize(oldSticky, mbox);
     const reopenSame = !!stickyKey && oldSticky === stickyKey;
     mbox.classList.toggle("modal-fluid", fluid);
+    // 工具弹窗（fluid）左下角提示可拖动缩放；普通弹窗不显示
+    const tip = $("modal-tip");
+    if (tip) tip.hidden = !fluid;
     // 先给默认值（普通弹窗每次重置），再用持久化的上次尺寸覆盖工具弹窗
     if (!reopenSame) {
       mbox.style.height = "";
@@ -4655,6 +4763,8 @@ const TP_BIND = {
   "tool-toml": "openFmtTool",
   "tool-hexedit": "openHexTool",
   "tool-barcode": "openQrTool",
+  "tool-pcalc": "openProgrammerCalcTool",
+  "tool-timestamp": "openTimestampTool",
   "tool-ipquery": "openIpTool",
   "tool-dns": "openDnsTool",
   "tool-modbus-rtu": "openModbusRtuTool",
@@ -4672,3 +4782,33 @@ for (const [id, fn] of Object.entries(TP_BIND)) {
     else window[fn]();
   };
 }
+
+// ---------------------------------------------------------------- 菜单栏快捷工具按钮
+// 时钟左侧一排图标按钮，按一级分类分组、组间竖线；悬浮显示名称；点击复用原菜单项 onclick。
+// [菜单项 id, 图标, 悬浮名, 服务 kind（仅服务类有，用于运行绿点）]
+const QT_GROUPS = [
+  ["文件服务", [["tool-http", "🌐", "HTTP 文件服务器", "http"], ["tool-ftp", "📁", "FTP 服务器", "ftp"], ["tool-tftp", "📦", "TFTP 服务器", "tftp"]]],
+  ["网络调试", [["tool-tcpudp", "🔌", "TCP/UDP 调试助手", "tcpudp"], ["tool-netserial", "🔗", "串口网络透传", "netserial"]]],
+  ["协议调试", [["tool-modbus-rtu", "⚙️", "Modbus RTU 调试", "modbus-rtu-slave"], ["tool-modbus-tcp", "🛠️", "Modbus TCP 调试", "modbus-tcp-server"], ["tool-crc", "✅", "CRC / 校验计算", null]]],
+  ["加密工具", [["tool-b64", "🔤", "Base64 加解密", null], ["tool-aes", "🔒", "AES 加解密", null], ["tool-rsa", "🔑", "RSA 加解密 / 签名验签", null], ["tool-md5", "#️⃣", "MD5 摘要", null], ["tool-sha256", "2️⃣", "SHA256 摘要", null], ["tool-sha512", "5️⃣", "SHA512 摘要", null]]],
+  ["数据", [["tool-json", "{}", "JSON 校验 / 格式化", null], ["tool-ini", "📝", "INI 校验 / 格式化", null], ["tool-xml", "<>", "XML 校验 / 格式化", null], ["tool-toml", "📄", "TOML 校验 / 格式化", null], ["tool-floathex", "0️⃣", "浮点数 ↔ 十六进制", null], ["tool-hexedit", "💾", "HEX 十六进制编辑", null]]],
+  ["其他工具", [["tool-barcode", "▦", "二维码 / 条码生成", null], ["tool-pcalc", "🧮", "程序员计算器", null], ["tool-timestamp", "🕐", "时间戳转换", null], ["tool-ipquery", "📍", "IP 地址查询", null], ["tool-dns", "🌍", "域名解析", null]]],
+];
+function initQuickTools() {
+  const box = $("quick-tools");
+  if (!box) return;
+  let html = "";
+  QT_GROUPS.forEach(([gname, items], gi) => {
+    if (gi > 0) html += '<span class="qt-sep" title="' + gname + '"></span>';
+    for (const [menuId, icon, title, kind] of items) {
+      html += `<button type="button" class="qt-btn" data-open="${menuId}" title="${title}" aria-label="${title}">` +
+        `<span class="qt-ico">${icon}</span>` +
+        (kind ? `<i class="qt-dot" id="qt-dot-${kind}" hidden></i>` : "") + `</button>`;
+    }
+  });
+  box.innerHTML = html;
+  box.querySelectorAll(".qt-btn").forEach((b) => {
+    b.onclick = () => { const orig = $(b.dataset.open); if (orig && orig.onclick) orig.onclick(); };
+  });
+}
+initQuickTools();
