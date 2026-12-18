@@ -3,14 +3,14 @@
 //! 用途：远程调试下位机 —— 开发机跑本工具连串口，局域网任意机器 `nc host port`
 //! 即可双向收发串口数据（裸 TCP 数据版，不含 RFC2217 Telnet 协商）。
 //!
-//! 架构：串口是同步 IO（serialport crate），用 std 线程 + 100ms 读超时；
+//! 架构：串口是同步 IO（serialport crate），用 std 线程 + 0 超时非阻塞读 + 1ms 轮询；
 //! TCP 用 tokio。两界通过无界通道衔接：
 //! - 串口读线程 → 广播通道（全部 TCP 客户端写任务）+ tool-data rx 事件
 //! - TCP 读任务 → std mpsc → 串口写线程 + tool-data tx 事件
-//! 停止：flag 置 false，串口线程一个读超时周期（100ms）内退出。
+//! 停止：flag 置 false，串口线程一个轮询周期（≤1ms）内退出。
 
 use crate::tools::{emit_data, ToolParams};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
@@ -52,9 +52,10 @@ async fn run_inner(
         .await
         .map_err(|e| format!("绑定 {addr} 失败: {e}"))?;
 
-    // 打开串口（主读）+ 克隆（专写），与 serial.rs 同款参数
+    // 打开串口（主读）+ 克隆（专写），与 serial.rs 同款参数：
+    // 0 超时非阻塞读 + 1ms 轮询——阻塞读会把克隆句柄的写压住几百毫秒（见 serial.rs 文件头注释）
     let port = serialport::new(&com, baud)
-        .timeout(Duration::from_millis(100))
+        .timeout(Duration::from_millis(0))
         .open()
         .map_err(|e| format!("打开 {com} 失败: {e}（检查是否被其他程序占用）"))?;
     let wport = port
@@ -86,8 +87,8 @@ async fn run_inner(
         while wflag.load(Ordering::Relaxed) {
             match srx.recv_timeout(Duration::from_millis(200)) {
                 Ok(data) => {
-                    if port.write_all(&data).is_ok() {
-                        let _ = port.flush();
+                    // 非阻塞写需轮询补写；不做 flush（flush 要等 TX 排空，低波特率大包会卡住后续发送）
+                    if crate::serial::write_all_retry(&mut *port, &data) {
                         emit_data(&app2, "netserial", "tx", &data);
                     }
                 }
@@ -107,13 +108,14 @@ async fn run_inner(
         let mut buf = vec![0u8; 4096];
         while rflag.load(Ordering::Relaxed) {
             match port.read(&mut buf) {
-                Ok(0) => continue,
+                Ok(0) => std::thread::sleep(Duration::from_millis(1)),
                 Ok(n) => {
                     fan_send(&fans_r, &buf[..n]);
                     emit_data(&app3, "netserial", "rx", &buf[..n]);
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => continue,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 Err(_) => {
                     emit_data(&app3, "netserial", "info",
                         format!("串口 {com3} 读取异常，透传已停止\r\n").as_bytes());

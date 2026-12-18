@@ -3,13 +3,19 @@
 // ssh_send / ssh_disconnect / ssh_connected 在 main.rs 按 id 自动分派到本模块。
 //
 // 线程模型：
-//   读线程 —— 独占串口本体，阻塞读（100ms 超时）→ emit_data；停止标志或错误 → 收尾
-//   写线程 —— 持有串口 clone，tx（终端输入）→ write_all；tx 丢弃后退出并释放 clone
-//   close —— 置停止标志：读线程下一轮超时后退出并释放本体句柄；写线程随注册表
+//   读线程 —— 独占串口本体，非阻塞读（0 超时）+ 1ms 轮询 → emit_data；停止标志或错误 → 收尾
+//   写线程 —— 持有串口 clone，tx（终端输入）→ write_all_retry；tx 丢弃后退出并释放 clone
+//   close —— 置停止标志：读线程下一轮轮询（≤1ms）即退出并释放本体句柄；写线程随注册表
 //           移除（tx 丢弃）退出释放 clone → Windows 下两处句柄都释放，COM 口才真正关闭
+//
+// 为什么不用阻塞读（曾经 .timeout(100ms)）：
+//   Windows 串口驱动下，读线程以阻塞超时挂在 ReadFile 时，另一线程对克隆句柄的 WriteFile
+//   会被压在 pending 读后面，实测（CH340 @115200）单次 8~12 字节写入阻塞 150~1000ms，
+//   按键/命令输入肉眼可见地卡。改为 0 超时非阻塞读 + 1ms 轮询后写入+回显仅 1~10ms，
+//   CPU 开销可忽略（空闲每秒约 1000 次空读）。
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -124,7 +130,7 @@ pub fn start(app: AppHandle, p: SerialParams) -> Result<u32, String> {
         .parity(parity)
         .stop_bits(stop_bits)
         .flow_control(flow)
-        .timeout(Duration::from_millis(100))
+        .timeout(Duration::from_millis(0))   // 0 超时 = 非阻塞读/写，避免阻塞读把写死锁在后（见文件头注释）
         .open()
         .map_err(|e| format!("打开 {} 失败: {}（检查是否被其他程序占用）", p.port, e))?;
 
@@ -139,7 +145,7 @@ pub fn start(app: AppHandle, p: SerialParams) -> Result<u32, String> {
         .map_err(|e| format!("串口克隆失败: {e}"))?;
     std::thread::spawn(move || {
         for data in rx {
-            if wport.write_all(&data).is_err() {
+            if !write_all_retry(&mut *wport, &data) {
                 break;
             }
         }
@@ -164,11 +170,14 @@ pub fn start(app: AppHandle, p: SerialParams) -> Result<u32, String> {
                 break;
             }
             match port.read(&mut buf) {
-                Ok(0) => continue,                    // 超时无数据
-                Ok(n) => super::ssh::emit_data(&app_read, id, &buf[..n]),
+                Ok(0) => std::thread::sleep(Duration::from_millis(1)),   // 非阻塞无数据：让出 CPU 1ms
+                Ok(n) => super::ssh::emit_data(&app_read, id, &buf[..n]), // 连续有数据不 sleep，直接再读
                 Err(e) => {
-                    // 超时是常态；其他错误（拔线/被抢占）退出
-                    if e.kind() != std::io::ErrorKind::TimedOut {
+                    // 0 超时下无数据表现为 TimedOut/WouldBlock，轮询等待；其他错误（拔线/被抢占）退出
+                    let k = e.kind();
+                    if k == std::io::ErrorKind::TimedOut || k == std::io::ErrorKind::WouldBlock {
+                        std::thread::sleep(Duration::from_millis(1));
+                    } else {
                         break;
                     }
                 }
@@ -188,4 +197,35 @@ fn parity_short(p: &str) -> &'static str {
         "even" => "E",
         _ => "N",
     }
+}
+
+/// 把一段数据完整写入串口。0 超时（非阻塞写）下 TX 缓冲满时 WriteFile 可能只写一部分
+/// 甚至返回 0 字节，这里 1ms 轮询重试直到写完；约 5 秒毫无进展视为端口异常返回 false。
+/// 供串口控制台写线程与「串口网络透传」共用。
+pub fn write_all_retry(port: &mut dyn serialport::SerialPort, data: &[u8]) -> bool {
+    let mut off = 0usize;
+    let mut stall = 0u32;
+    while off < data.len() {
+        match port.write(&data[off..]) {
+            Ok(0) => {
+                stall += 1;
+                if stall > 5000 { return false; }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(n) => {
+                off += n;
+                stall = 0;
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                stall += 1;
+                if stall > 5000 { return false; }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(_) => return false,
+        }
+    }
+    true
 }
