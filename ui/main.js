@@ -149,7 +149,8 @@ function esc(s) {
 // ---------------------------------------------------------------- 事件监听
 
 // ---------------------------------------------------------------- 关键词高亮（xterm 写入前 ANSI 感知染色，默认开启）
-// 纯文本段中的日志关键词 / IP 地址染色（error 红 / warn 黄 / debug 灰 / info 青 / 成功绿 / IP 紫）。
+// 纯文本段中的日志关键词 / IP 地址染色：错误（not found / timed out / refused 等）粗红、
+// 警告（warning / deprecated / retry）粗黄、debug 灰、info 青、成功状态（done / running 等）绿、IP 紫。
 // 服务器自己输出 ANSI 颜色的段不动（只染无显式前景色的文本）；检测到备用屏缓冲
 // （vim/htop 等全屏程序 \x1b[?1049h 切换）时整体旁路；chunk 边界截断的转义序列 /
 // 关键词前缀暂存尾缓冲，40ms 定时兜底冲刷，避免半截词永久滞留。
@@ -157,11 +158,26 @@ function esc(s) {
 const KW_PREF_KEY = "kw_highlight_pref";
 let kwPrefOn = localStorage.getItem(KW_PREF_KEY) !== "0";
 
-const KW_RE = /\b(fatal|error|failed|fail|failure|unable|invalid|cannot|denied|reject|critical|panic)\b|\b(warning|warn)\b|\b(debug)\b|\b(info|notice)\b|\b(success(?:ful)?|completed?|online)\b|\b(\d{1,3}(?:\.\d{1,3}){3})\b/gi;
+// 词表按"开发常用"设计：
+// 组1 错误粗红：fatal/error/failed 系 + not found/no such/timed out/unreachable 等经典报错短语
+// 组2 警告粗黄：warning/deprecated/retry/skipped/pending/inactive/stale
+// 组3 debug 灰、组4 info 青：verbose/trace 归入 debug，notice 归入 info
+// 组5 成功绿：success/done/ok/passed/running/listening/established 等状态词
+// 组6 IP 紫：IPv4 地址
+// 全部 \b 词边界匹配（ok 不会命中 token、active 不会命中 inactive），大小写不敏感
+const KW_RE = /\b(fatal|error|failed|fail|failure|unable|invalid|cannot|denied|refused|forbidden|unauthorized|reject(?:ed)?|critical|panic|not found|no such|unreachable|timeout|timed out|illegal|abort(?:ed)?|corrupt(?:ed)?|unexpected|missing|unknown|unrecognized|exception|traceback|segmentation fault|segfault|killed|out of memory|broken pipe|dead)\b|\b(warning|warn|deprecated|obsolete|retry(?:ing)?|skip(?:ping|ped)?|pending|inactive|stale)\b|\b(debug|verbose|trace)\b|\b(info|notice)\b|\b(success(?:ful|fully)?|completed?|done|ok|passed|ready|online|connected|established|listening|started|running|active|enabled|available|healthy)\b|\b(\d{1,3}(?:\.\d{1,3}){3})\b/gi;
 const KW_SGR = ["1;31", "1;33", "90", "36", "32", "35"];   // 组1错误粗红 / 2警告粗黄 / 3debug灰 / 4info青 / 5成功绿 / 6IP紫
+// KW_WORDS 仅用于帧尾"半个关键词"暂存判定（跨帧截断时等下一帧拼全再染，避免半截词漏染）。
+// 短语拆成单词收录（not found → not/not…found），不参与染色本身。
 const KW_WORDS = ["fatal", "error", "failed", "fail", "failure", "unable", "invalid", "cannot", "denied",
-  "reject", "critical", "panic", "warning", "warn", "debug", "info", "notice",
-  "success", "successful", "complete", "completed", "online"];
+  "refused", "forbidden", "unauthorized", "rejected", "reject", "critical", "panic", "unreachable",
+  "timeout", "timed", "illegal", "aborted", "abort", "corrupted", "corrupt", "unexpected", "missing",
+  "unknown", "unrecognized", "exception", "traceback", "segmentation", "segfault", "killed", "dead",
+  "memory", "out", "broken", "pipe", "found", "such", "not",
+  "warning", "warn", "deprecated", "obsolete", "retrying", "retry", "skipped", "skipping", "skip", "pending", "inactive", "stale",
+  "debug", "verbose", "trace", "info", "notice",
+  "success", "successful", "successfully", "completed", "complete", "done", "ok", "passed", "ready",
+  "online", "connected", "established", "listening", "started", "running", "active", "enabled", "available", "healthy"];
 
 // 纯文本段染色（SGR 注入后用 39 恢复默认前景色；该段本来无自定义前景色，故 39 即还原）
 function kwColorize(seg) {
@@ -271,7 +287,7 @@ function kwFilter(s, text) {
       if (s.closed || !s.term) { s.kwTail = ""; return; }
       const t = s.kwTail || "";
       s.kwTail = "";
-      if (t) s.term.write(kwProcess(s, t, true).out, () => calibrateCdFromScreen(s));
+      if (t) s.term.write(kwProcess(s, t, true).out, () => { calibrateCdFromScreen(s); scheduleScrollBtn(); });
     }, 40);
   }
   return out;
@@ -290,9 +306,10 @@ function writeTerm(s, data) {
   if (b && b.viewportY !== undefined && b.baseY !== undefined && b.viewportY < b.baseY) {
     keepView = b.baseY - b.viewportY;   // 正在向上翻历史：距底部的行数
   }
-  if (keepView === 0 && !needCal) { t.write(data); return; }
+  if (keepView === 0 && !needCal) { t.write(data, scheduleScrollBtn); return; }
 
   t.write(data, () => {
+    scheduleScrollBtn();
     // 视口保护：scrollback 溢出 trim 旧行会让视口突变（"卡一下跳到顶"），
     // 写入后按原来的"距底部行数"还原，保持用户正在看的位置不动。
     if (keepView > 0 && t.buffer && t.buffer.active) {
@@ -303,6 +320,26 @@ function writeTerm(s, data) {
     if (needCal) calibrateCdFromScreen(s);
   });
 }
+
+// ---------------------------------------------------------------- 终端「滚动到底部」悬浮按钮
+// 终端视口不在底部时显示（右下角悬浮），点击直接跳到底部；rAF 节流避免每帧读缓冲
+let scrollBtnPending = false;
+function scheduleScrollBtn() {
+  if (scrollBtnPending) return;
+  scrollBtnPending = true;
+  requestAnimationFrame(() => { scrollBtnPending = false; updateScrollBtn(); });
+}
+function updateScrollBtn() {
+  const btn = $("btn-scroll-bottom");
+  if (!btn) return;
+  const s = curSession();
+  const b = s && s.term && s.term.buffer && s.term.buffer.active;
+  const show = !!(s && !s.closed && b && b.type !== "alternate" &&
+    b.baseY != null && b.viewportY != null && b.viewportY < b.baseY);
+  btn.hidden = !show;
+}
+// 兜底轮询：xterm 异步写盘/滚动事件偶发不触发时也能及时显隐（读两个数字，开销可忽略）
+setInterval(updateScrollBtn, 400);
 
 // 无转义序列的纯文本写入（信息行等）：跟随关键词高亮偏好与备用屏状态。
 // 统一把 \n 归一化为 \r\n：终端 convertEol=false 时 LF 只下移不回列，
@@ -363,32 +400,6 @@ listen("ssh-data", (e) => {
   if (!s) return;
   const text = s.dec.decode(b64ToBytes(e.payload.data), { stream: true });
 
-  // 配色注入回显吞噬：注入命令是前端发出的，其 tty 回显与发送内容逐字符相同；
-  // 缓冲匹配到完整命令后整段吞掉（静默执行），只渲染其后的正常输出；
-  // 1.5 秒未匹配（网络分帧异常等）则放弃吞噬、照常显示，兜底不丢数据
-  if (s.injectEcho) {
-    const ie = s.injectEcho;
-    if (Date.now() - ie.since > 1500) {
-      s.injectEcho = null;
-      ensureTerm(s).write(kwFilter(s, ie.buf), () => calibrateCdFromScreen(s));
-      logAppend(s, stripAnsi(ie.buf));
-    } else {
-      ie.buf += text;
-      const i = ie.buf.indexOf(ie.cmd);
-      if (i !== -1) {
-        const rest = ie.buf.slice(i + ie.cmd.length);
-        s.injectEcho = null;
-        if (rest) {
-          const plain = stripAnsi(rest);
-          if (s.cdProbe) collectPwdProbe(s, plain);
-          ensureTerm(s).write(kwFilter(s, rest), () => calibrateCdFromScreen(s));
-          logAppend(s, plain);
-        }
-      }
-      return;   // 等待/吞噬期间不渲染
-    }
-  }
-
   if (zmFilter(s, text)) return;   // ZMODEM 帧流：吞掉不渲染，防乱码卡死
   const plain = stripAnsi(text);
   // 第 3 层 pwd 兜底：cd 后若提示符提不到路径，会发一条带标记的命令，从回显里抓绝对路径
@@ -418,7 +429,6 @@ listen("ssh-closed", (e) => {
   if (s) {
     s.closed = true;
     if (s.zm) { clearTimeout(s.zmTimer); s.zmTimer = null; s.zm = null; }   // 清理 ZMODEM 过滤态
-    s.injectEcho = null;   // 清理配色注入回显吞噬态
     showReconnectHint(s);
   }
   invoke("sysmon_stop", { id: e.payload.id }).catch(() => {});
@@ -791,7 +801,7 @@ function termWidth(str) {
 }
 
 // 软件版本号：初始化时由后端 app_version 覆盖为准确值；默认值仅用于后端尚未返回的极早时刻
-let APP_VERSION = "3.0.0";
+let APP_VERSION = "3.1.0";
 
 // SmartXterm 欢迎框（MobaXterm 风格）：ASCII 方框 + 居中标题 + 缩进条目 + 绿色标记 + 蓝色链接。
 // 尺寸：框总宽 72 列，终端里左右各留 4 列（4 + 72 + 4 = 80，与终端最小 80 列一一对应）。
@@ -861,10 +871,12 @@ function ensureTerm(s) {
   }
   t.open(box);
   attachWebgl(s);   // GPU 渲染（失败自动回退 DOM）
+  t.onScroll(() => scheduleScrollBtn());   // 滚动时同步悬浮按钮显隐
   if (s.welcome) t.write(s.welcome);
   // 键盘拦截：Ctrl+C 复制所选（无选中则放行发 ^C）、Ctrl+V 走后端剪贴板粘贴；其余交给 xterm
   t.attachCustomKeyEventHandler((ev) => {
     if (ev.type !== "keydown") return true;
+    if (hotkeyDispatch(ev)) return false;   // 快捷命令热键：拦截执行，不发给终端
     const k = ev.key.toLowerCase();
     if (ev.ctrlKey && !ev.altKey && !ev.metaKey && k === "c") {
       const sel = t.getSelection();
@@ -930,6 +942,7 @@ function mountTerm(s, container) {
   }
   if (s.termBox.parentElement !== container) container.appendChild(s.termBox);
   fitTerm(s);
+  scheduleScrollBtn();   // 切换会话后同步悬浮按钮显隐
 }
 
 // 终端最小列数：欢迎框占 80 列（4 留白 + 72 框 + 4 留白），再窄就折行错位。
@@ -1324,8 +1337,6 @@ async function createSession(params) {
   loadSftpHome(s);
   // 状态监视默认随连接自动打开（可在 SFTP 页关闭）
   if (sysmonPrefOn()) invoke("sysmon_start", { id }).catch(() => {});
-  // 「终端外观 → 注入服务器配色」开启时：连接成功后注入颜色别名与彩色提示符
-  injectServerColors(s);
   return id;
 }
 
@@ -1488,8 +1499,6 @@ async function reconnectSession(s) {
   s.closed = false;
   s.reconnecting = false;
   s.reconnHinted = false;
-  s.colorInjected = false;   // 重连是新 shell 会话：别名已失效，允许重新注入
-  injectServerColors(s);
   if (activeId === oldId) activeId = r.id;
   for (let i = 0; i < paneSlots.length; i++) if (paneSlots[i] === oldId) paneSlots[i] = r.id;
   // SFTP / 状态监视复位（旧连接的状态已失效）
@@ -2233,6 +2242,13 @@ $("btn-clear").onclick = () => {
   if (s && s.term) s.term.clear();   // xterm 清屏（保留当前提示符行）
 };
 
+// 终端右下角「滚动到底部」悬浮按钮：跳到底部并焦点回终端
+$("btn-scroll-bottom").onclick = () => {
+  const s = curSession();
+  if (s && s.term) { s.term.scrollToBottom(); s.term.focus(); }
+  scheduleScrollBtn();
+};
+
 $("btn-savelog").onclick = async () => {
   const s = sessions.get(activeId);
   if (!s) return;
@@ -2803,11 +2819,155 @@ function loadCmds() {
       auto: c.auto !== false,
       interval: Number.isFinite(+c.interval) && +c.interval >= 0 ? +c.interval : 1000,
       icon: c.icon || "",
+      hotkey: typeof c.hotkey === "string" ? c.hotkey : "",   // 可选快捷键（如 "Ctrl+Alt+K" / "F3"），终端聚焦时触发
     }));
   } catch (e) { return []; }
 }
 
 function saveCmds(l) { localStorage.setItem(CMD_KEY, JSON.stringify(l)); }
+
+// ---------------------------------------------------------------- 快捷键（绑定到快捷命令条目，终端聚焦时按下立即执行）
+// 规则：F1~F12 可单独使用；字母/数字必须带 Ctrl 或 Alt（仅 Shift 不行，否则干扰正常输入）；
+// Ctrl+C / Ctrl+V 被复制粘贴占用不允许绑定。录制在命令编辑弹窗完成；保存时若与其他命令
+// 重复则自动改绑（旧命令解除）。执行复用 runCmd：自动执行命令附回车，手动命令仅输入。
+
+const HK_RESERVED = new Set(["Ctrl+C", "Ctrl+V"]);
+let pickedHotkey = "";     // 弹窗正在编辑的快捷键（保存时写入条目 / 工具映射）
+let hkRecording = false;   // 录制中：全局捕获下一个按键
+let hkEditIdx = -1;        // 正在编辑的命令下标（-1 = 新增），用于重复绑定提示
+let hkRefreshFn = null;    // 录制结果刷新回调（由命令编辑弹窗 / 工具快捷键设置弹窗设置）
+
+// 从 keydown 生成规范快捷键字符串；不符合规则返回 ""
+function hkFromEvent(ev) {
+  const code = ev.code || "";
+  let key = "";
+  const fk = code.match(/^F([1-9]|1[0-2])$/);
+  const lk = code.match(/^Key([A-Z])$/);
+  const dk = code.match(/^Digit([0-9])$/);
+  if (fk) key = "F" + fk[1];
+  else if (lk) key = lk[1];
+  else if (dk) key = dk[1];
+  else return "";                                   // 仅支持字母 / 数字 / F1~F12
+  const mods = [];
+  if (ev.ctrlKey) mods.push("Ctrl");
+  if (ev.altKey) mods.push("Alt");
+  if (ev.shiftKey) mods.push("Shift");
+  if (!fk && mods.length === 0) return "";          // 裸字母/数字不允许
+  if (!fk && !mods.includes("Ctrl") && !mods.includes("Alt")) return "";   // 仅 Shift 不允许
+  return mods.join("+") + (mods.length ? "+" : "") + key;
+}
+
+// 该快捷键当前被哪条命令占用（excludeIdx 之外）
+function hotkeyOwner(hk, excludeIdx) {
+  if (!hk) return null;
+  return loadCmds().find((c, i) => c.hotkey === hk && i !== excludeIdx) || null;
+}
+
+// 保存互斥：把 hk 从其他命令上解除（excludeIdx 保留）
+function applyHotkeyExclusive(list, excludeIdx, hk) {
+  if (!hk) return;
+  list.forEach((c, i) => { if (i !== excludeIdx && c.hotkey === hk) c.hotkey = ""; });
+}
+
+// 修饰键按下（还没按主键）：保持录制，提示已按住的键
+const HK_MOD_RE = /^(Control|Alt|Shift|Meta)(Left|Right)?$/;
+let hkHadModDown = false;   // 本次录制是否捕获到过修饰键 keydown（被其他软件吞键时 keyup 不误取消）
+let hkRecTimer = null;      // 录制超时保险：录制态绝不能卡住全局键盘
+
+// 结束录制并复位所有录制按钮；msg 一次性提示交给当前弹窗刷新回调
+function hkCancelRecording(msg) {
+  clearTimeout(hkRecTimer);
+  hkRecTimer = null;
+  hkRecording = false;
+  hkHadModDown = false;
+  document.querySelectorAll("button.rec").forEach((b) => { b.textContent = "⌨ 录制"; b.classList.remove("rec"); });
+  if (hkRefreshFn) hkRefreshFn(msg);
+}
+// 进入录制：6 秒无完整按键自动取消，防止 hkRecording 滞留导致全局键盘被吞
+function hkStartRec() {
+  hkRecording = true;
+  hkHadModDown = false;
+  pickedHotkey = "";
+  clearTimeout(hkRecTimer);
+  hkRecTimer = setTimeout(() => hkCancelRecording("录制超时已取消"), 6000);
+}
+
+// 录制：capture 阶段全局监听，优先于弹窗输入框与终端；hkRecording 由「录制」按钮置位
+document.addEventListener("keydown", (ev) => {
+  if (!hkRecording) return;
+  if (HK_MOD_RE.test(ev.code || "")) {
+    // 单独按 Ctrl/Alt/Shift：不吞事件（避免干扰其他软件的热键钩子/输入法），
+    // 只记录状态等主键补全组合
+    hkHadModDown = true;
+    const mods = [];
+    if (ev.ctrlKey) mods.push("Ctrl");
+    if (ev.altKey) mods.push("Alt");
+    if (ev.shiftKey) mods.push("Shift");
+    const btn = document.querySelector("button.rec");
+    if (btn) btn.textContent = mods.length ? `已按 ${mods.join("+")}，再按字母/数字/F1~F12` : "按下快捷键…（Esc 取消）";
+    return;
+  }
+  ev.preventDefault();
+  ev.stopPropagation();
+  if (ev.key === "Escape") { hkCancelRecording("已取消录制"); return; }
+  const hk = hkFromEvent(ev);
+  if (!hk) { pickedHotkey = ""; hkCancelRecording("不支持的按键：请用 Ctrl/Alt(+Shift)+字母/数字 或 F1~F12"); return; }
+  if (HK_RESERVED.has(hk)) { pickedHotkey = ""; hkCancelRecording(`${hk} 被复制/粘贴占用，不能作为快捷键`); return; }
+  pickedHotkey = hk;
+  hkCancelRecording();
+}, true);
+
+// 修饰键全部松开仍未按主键：取消本次录制（避免录制态滞留）。
+// 注意：Ctrl 等 keydown 可能被其他注册了全局热键的软件吞掉（收不到 keydown 只收到 keyup），
+// 此时 hkHadModDown=false，忽略 keyup 继续等待；即便彻底收不到事件，也有超时/点击双保险。
+document.addEventListener("keyup", (ev) => {
+  if (!hkRecording || !HK_MOD_RE.test(ev.code || "")) return;
+  if (ev.ctrlKey || ev.altKey || ev.shiftKey) return;
+  if (!hkHadModDown) return;
+  hkCancelRecording("已取消录制（未按主键）");
+}, true);
+
+// 录制中点击任意处 = 取消录制（第二重保险）
+document.addEventListener("mousedown", (ev) => {
+  if (!hkRecording) return;
+  hkCancelRecording("已取消录制");
+}, true);
+
+// 刷新录制行显示（命令弹窗打开时 DOM 存在；msg 优先显示一次性提示）
+function hkDialogRefresh(msg) {
+  const show = document.getElementById("dlg-hk-show");
+  const warn = document.getElementById("dlg-hk-warn");
+  if (!show) return;
+  show.textContent = pickedHotkey || "未设置";
+  if (!warn) return;
+  if (msg) { warn.textContent = msg; return; }
+  const owner = hotkeyOwner(pickedHotkey, hkEditIdx);
+  warn.textContent = owner ? `⚠ 已绑定「${cmdLabel(owner)}」，保存后改绑到本命令` : "";
+}
+
+// 终端 keydown 拦截入口：命中命令快捷键则执行、命中工具快捷键则开/关工具弹窗
+// （true = 事件已消费，不再发给终端）
+function hotkeyDispatch(ev) {
+  if (ev.repeat) return false;
+  const hk = hkFromEvent(ev);
+  if (!hk) return false;
+  const hit = loadCmds().find((c) => c.hotkey === hk);
+  if (hit) {
+    ev.preventDefault();
+    const sa = curSession();
+    if (!sa || sa.closed) { stNotify(`快捷键 ${hk}：当前没有已连接的会话`, true); return true; }
+    runCmd(hit);
+    stNotify(`快捷键 ${hk} → ${cmdLabel(hit)}`);
+    return true;
+  }
+  const kind = toolHotkeyHit(hk);
+  if (kind) {
+    ev.preventDefault();
+    toggleToolByKind(kind);
+    return true;
+  }
+  return false;
+}
 
 function loadCmdGroups() {
   try {
@@ -3303,7 +3463,13 @@ function renderCmdBar() {
         ico.textContent = cmdIcon(c);
         b.appendChild(ico);
         b.appendChild(document.createTextNode(cmdLabel(c)));
-        b.dataset.tip = c.auto === false ? `${c.cmd}\n(手动执行：仅输入不回车)` : c.cmd;
+        if (c.hotkey) {
+          const hk = document.createElement("span");
+          hk.className = "cmd-hk";
+          hk.textContent = c.hotkey;
+          b.appendChild(hk);
+        }
+        b.dataset.tip = (c.hotkey ? `快捷键 ${c.hotkey}\n` : "") + (c.auto === false ? `${c.cmd}\n(手动执行：仅输入不回车)` : c.cmd);
         b.addEventListener("mouseenter", (ev) => showCmdTip(b, ev));
         b.addEventListener("mousemove", positionCmdTip);
         b.addEventListener("mouseleave", hideCmdTip);
@@ -3349,6 +3515,8 @@ async function editCmd(i) {
     numValue: c.interval != null ? c.interval : 1000,
     checked: c.auto !== false,
     icon: c.icon || "",
+    hotkey: c.hotkey || "",
+    hotkeyIdx: i,
     groups: loadCmdGroups(),
     groupValue: c.group || "default",
   });
@@ -3362,12 +3530,14 @@ async function editCmd(i) {
     interval: Number.isFinite(r.num) && r.num >= 0 ? Math.round(r.num) : 1000,
     auto: r.checked !== false,
     icon: r.icon || "",
+    hotkey: r.hotkey || "",
     group: r.group || "default",
   };
+  applyHotkeyExclusive(l, i, l[i].hotkey);
   saveCmds(l);
   renderCmds();
   renderCmdBar();
-  stNotify(`已更新「${cmdLabel(l[i])}」`);
+  stNotify(l[i].hotkey ? `已更新「${cmdLabel(l[i])}」并绑定快捷键 ${l[i].hotkey}` : `已更新「${cmdLabel(l[i])}」`);
 }
 
 // 删除单条快捷命令：行内 × 与右键菜单共用
@@ -3450,12 +3620,15 @@ function renderCmds() {
       for (const { c, i } of items) {
         const item = document.createElement("div");
         item.className = "cmd-item";
-        item.title = (c.auto === false ? `${c.cmd}\n(手动执行：仅输入不回车)\n` : `${c.cmd}\n`) + `(批量执行间隔: ${c.interval != null ? c.interval : 1000}ms)`;
-        // 紧凑单行：显示名（备注优先）+ 手动标记 + 删除
+        item.title = (c.hotkey ? `快捷键 ${c.hotkey}\n` : "") +
+          (c.auto === false ? `${c.cmd}\n(手动执行：仅输入不回车)\n` : `${c.cmd}\n`) +
+          `(批量执行间隔: ${c.interval != null ? c.interval : 1000}ms)`;
+        // 紧凑单行：显示名（备注优先）+ 快捷键徽标 + 手动标记 + 删除
         item.innerHTML = `
           <div class="cmd-head">
             <span class="cmd-icon" title="命令图标（右键可更换）">${esc(cmdIcon(c))}</span>
             <span class="cmd-name">${esc(cmdLabel(c))}</span>
+            ${c.hotkey ? `<span class="cmd-hk" title="终端聚焦时按此键立即执行">${esc(c.hotkey)}</span>` : ""}
             ${c.auto === false ? '<span class="cmd-tag" title="手动执行：仅输入不回车">手动</span>' : ""}
             <span class="cmd-edit" title="编辑命令">✎</span>
             <span class="side-x" title="删除">×</span>
@@ -3524,7 +3697,8 @@ $("btn-cmd-add").onclick = async () => {
   });
   if (r === null || !r.text) return;
   const list = loadCmds();
-  list.push({ remark: r.text2 || "", cmd: r.text, group: r.group || "default", auto: r.checked, interval: r.num, icon: r.icon || "" });
+  list.push({ remark: r.text2 || "", cmd: r.text, group: r.group || "default", auto: r.checked, interval: r.num, icon: r.icon || "", hotkey: r.hotkey || "" });
+  applyHotkeyExclusive(list, list.length - 1, r.hotkey || "");
   saveCmds(list);
   renderCmds();
   renderCmdBar();
@@ -4186,46 +4360,8 @@ $("mi-restore-cmds").onclick = async () => {
   restoreBuiltinCmds();
 };
 
-// ---------------------------------------------------------------- 服务器配色注入（可选，默认关）
-// 「终端外观」里勾选后，SSH 连接成功（含断线重连）时向 shell 注入一组颜色别名 + 彩色提示符。
-// 只改当前会话的运行时环境（alias / PS1），不写任何服务器配置文件，断开即失效、不影响设备；
-// 让精简固件（无彩色 alias 的嵌入式 rootfs）也能有 MobaXterm 式的彩色终端体验。
-const COLOR_INJECT_KEY = "inject_color_pref";
-// 默认开启：未做过选择（无 localStorage 记录）时视为开启；在「选项 → 终端外观」里可关闭
-function colorInjectOn() { return localStorage.getItem(COLOR_INJECT_KEY) !== "0"; }
-
-// 注入命令：核心安全集（GNU ls/grep 全版本支持 --color=auto）。egrep/fgrep 映射到 grep -E/-F，
-// 避免"服务器无 egrep 可执行文件"的情况。diff/ip/dmesg/lsblk 的 --color 仅较新版本支持，
-// 先试运行探测（吞掉输出，失败返回非零），支持才定义别名，老版本设备不会因此报错。
-// PS1 仅在 bash 下覆盖（条件保护，zsh/ash 不受影响），且只加颜色不改结构
-// （仍为 \u@\h:\w\$，SFTP cd 提示符校准的路径解析不受影响）。
-function buildColorInjectCmd() {
-  return "alias ls='ls --color=auto';alias ll='ls -l --color=auto';alias la='ls -A --color=auto';" +
-    "alias grep='grep --color=auto';alias egrep='grep -E --color=auto';alias fgrep='grep -F --color=auto';" +
-    "diff --color=auto /dev/null /dev/null >/dev/null 2>&1 && alias diff='diff --color=auto';" +
-    "ip -color=auto link >/dev/null 2>&1 && alias ip='ip -color=auto';" +
-    "dmesg --color=auto >/dev/null 2>&1 && alias dmesg='dmesg --color=auto';" +
-    "lsblk --color=auto >/dev/null 2>&1 && alias lsblk='lsblk --color=auto';" +
-    "[ -n \"$BASH_VERSION\" ] && PS1='\\[\\e[01;32m\\]\\u@\\h\\[\\e[0m\\]:\\[\\e[01;34m\\]\\w\\[\\e[0m\\]\\$ ';";
-}
-
-function injectServerColors(s) {
-  if (!s || s.local || s.serial || s.closed || !colorInjectOn()) return;
-  if (s.colorInjected) return;
-  s.colorInjected = true;
-  // 延迟发送：等登录提示 / motd 先输出完
-  setTimeout(() => {
-    if (s.closed) return;
-    const cmd = buildColorInjectCmd();
-    ensureTerm(s).write(kwPlain(s,
-      "\r\n\x1b[90m[SmartXterm] 已注入服务器配色（彩色 ls/grep/diff/ip 等命令与提示符）：仅当前会话生效，不影响设备配置；如需关闭可在「选项 → 终端外观」取消勾选\x1b[0m\r\n"));
-    // 静默执行：命令回显由前端在 ssh-data 里缓冲匹配后吞掉（见 ssh-data 的 injectEcho 分支）
-    s.injectEcho = { cmd, buf: "", since: Date.now() };
-    invoke("ssh_send", { id: s.id, data: cmd + "\r" }).catch(() => { s.injectEcho = null; });
-  }, 1200);
-}
-
 // ---------------------------------------------------------------- 终端外观设置（背景色/字体颜色/字体/字号，localStorage 持久化）
+// 注：配色注入功能已移除——终端只渲染服务器自身输出（有配置就有颜色）+ 本地关键词高亮。
 
 const TERM_APPEARANCE_KEY = "term_appearance";
 // 字体下拉：显示名 → CSS font-family 栈
@@ -4296,10 +4432,7 @@ $("mi-term-appearance").onclick = async () => {
   const html = `
     <div class="dlg-appear">
       <label class="dlg-check"><input type="checkbox" id="dlg-term-on"${saved.on ? " checked" : ""} /> 启用自定义外观（不勾选则跟随亮/暗主题）</label>
-      <label class="dlg-check"><input type="checkbox" id="dlg-kw"${kwPrefOn ? " checked" : ""} /> 关键词高亮（error / info / debug / IP 地址自动着色）</label>
-      <label class="dlg-check"><input type="checkbox" id="dlg-inject"${colorInjectOn() ? " checked" : ""} />
-        <span>连接后注入服务器配色（彩色 ls / grep / diff / ip 等命令 + 彩色提示符，终端显示更好看）<br /><small>不影响设备配置，仅当前会话运行时生效，断开即失效；老系统命令会自动探测后跳过</small></span>
-      </label>
+      <label class="dlg-check"><input type="checkbox" id="dlg-kw"${kwPrefOn ? " checked" : ""} /> 关键词高亮（error / not found / warning / done / IP 等开发常用词自动着色）</label>
       <div class="dlg-presets">
         <span class="dlg-presets-label">快速预设</span>
         ${TERM_PRESETS.map((p, i) => `<button type="button" class="dlg-preset" id="dlg-preset-${i}" data-i="${i}">${p[0]}</button>`).join("")}
@@ -4353,9 +4486,6 @@ $("mi-term-appearance").onclick = async () => {
     localStorage.setItem(TERM_APPEARANCE_KEY, JSON.stringify(collect()));
     localStorage.setItem("term_type", $("dlg-term-type").value);
     setKwHighlight($("dlg-kw").checked);   // 关键词高亮随弹窗保存
-    localStorage.setItem(COLOR_INJECT_KEY, $("dlg-inject").checked ? "1" : "0");
-    // 刚勾选：立即对当前所有已连接的 SSH 会话注入，无需重连
-    if ($("dlg-inject").checked) for (const s of sessions.values()) injectServerColors(s);
   }
   applyTermAppearance(loadTermAppearance());
 };
@@ -4594,9 +4724,20 @@ async function uiPickIcon(current) {
   return pickedIcon || "";         // "" 表示恢复自动推断
 }
 
-// 带图标选择的添加/编辑命令弹窗：复用 uiDialog 的控件，追加图标网格
+// 带图标选择的添加/编辑命令弹窗：复用 uiDialog 的控件，追加图标网格与快捷键录制
 async function uiPickCmdDialog(opts) {
-  const r = await uiDialog({
+  pickedHotkey = opts.hotkey || "";
+  hkEditIdx = opts.hotkeyIdx != null ? opts.hotkeyIdx : -1;
+  const hkRow =
+    `<div class="dlg-label" style="margin-top:8px;">快捷键（可选）：终端聚焦时按下立即执行本命令</div>` +
+    `<div class="hk-row">` +
+      `<button type="button" class="btn small" id="dlg-hk-btn">⌨ 录制</button>` +
+      `<span class="hk-show" id="dlg-hk-show">${esc(pickedHotkey || "未设置")}</span>` +
+      `<button type="button" class="btn small" id="dlg-hk-clear">清除</button>` +
+      `<span class="hk-warn" id="dlg-hk-warn"></span>` +
+    `</div>` +
+    `<div class="dlg-hint">支持 Ctrl/Alt(+Shift)+字母/数字 与 F1~F12；Ctrl+C、Ctrl+V 被复制粘贴占用。重复绑定保存时自动改绑到本命令。</div>`;
+  const p = uiDialog({
     title: opts.title || "快捷命令",
     input: true, cancel: true,
     message: opts.message || "输入命令内容：",
@@ -4606,11 +4747,31 @@ async function uiPickCmdDialog(opts) {
     number: { label: "执行后间隔(ms)：批量执行时等待该时间再执行下一条", value: opts.numValue != null ? opts.numValue : 1000, placeholder: "1000" },
     select: { label: "添加到分组：", options: opts.groups.map((g) => ({ value: g.id, label: g.name })), value: opts.groupValue || "default" },
     checkbox: { label: " 自动执行（发送后自动回车）", checked: opts.checked !== false },
-    html: iconGridHtml(opts.icon || ""),
+    html: iconGridHtml(opts.icon || "") + hkRow,
     width: 560,
   });
+  // uiDialog 同步构建 DOM，这里立即接线录制控件（await 之前，用户还没机会点）
+  hkRefreshFn = (msg) => hkDialogRefresh(msg);
+  const hkBtn = document.getElementById("dlg-hk-btn");
+  const hkClear = document.getElementById("dlg-hk-clear");
+  if (hkBtn) hkBtn.onclick = () => {
+    hkStartRec();
+    hkBtn.textContent = "按下快捷键…（Esc 取消）";
+    hkBtn.classList.add("rec");
+  };
+  if (hkClear) hkClear.onclick = () => {
+    hkRecording = false;
+    pickedHotkey = "";
+    if (hkBtn) { hkBtn.textContent = "⌨ 录制"; hkBtn.classList.remove("rec"); }
+    hkDialogRefresh();
+  };
+  hkDialogRefresh();
+  const r = await p;
+  hkRecording = false;
+  hkRefreshFn = null;
   if (r === null) return null;
   r.icon = pickedIcon || "";
+  r.hotkey = pickedHotkey;
   return r;
 }
 
@@ -4657,13 +4818,13 @@ $("mi-guide").onclick = () => {
       sec("④ SFTP 文件管理",
         "左侧「SFTP」页浏览远程目录：<b>双击目录进入</b>、双击文件下载、路径栏回车跳转。把本地文件或文件夹<b>拖入终端窗口</b>即上传到当前目录（用屏幕外桥接窗口接收系统拖放，标签拖动不受影响）；暂不支持从 SFTP 反向拖出。<b>传目录</b>可递归上下传，传输中可点状态栏「取消」。进度与结果显示在<b>状态栏右侧独立结果区</b>，失败时红色、超时自动消失。勾选「自动切换」后终端里 cd 会带动 SFTP 同步切目录。") +
       sec("⑤ 快捷命令",
-        "左侧「快捷命令」页可分组管理常用命令，<b>点击即发送</b>到当前终端执行；可设置自动执行与循环间隔。终端下方命令条悬停可在指针上方看完整命令，按住鼠标左右拖动滚动，位置在本次运行期间保持。每条命令右侧有 ✎ 编辑和 × 删除图标，右键菜单也同样是「编辑命令 / 删除命令」；编辑弹窗统一修改备注、图标、执行间隔、自动执行与所属分组。支持整组或全部命令导入/导出 JSON。") +
+        "左侧「快捷命令」页可分组管理常用命令，<b>点击即发送</b>到当前终端执行；可设置自动执行与循环间隔。终端下方命令条悬停可在指针上方看完整命令，按住鼠标左右拖动滚动，位置在本次运行期间保持。每条命令右侧有 ✎ 编辑和 × 删除图标，右键菜单也同样是「编辑命令 / 删除命令」；编辑弹窗统一修改备注、图标、执行间隔、自动执行与所属分组，并可<b>录制快捷键</b>：终端聚焦时按下（如 Ctrl+Alt+K、F3）立即执行该命令，支持 Ctrl/Alt(+Shift)+字母/数字与 F1~F12，重复绑定自动改绑。支持整组或全部命令导入/导出 JSON。") +
       sec("⑥ 多窗格（同步输入）",
         "「视图」菜单切换单/双/四窗格：子窗格右上角 ✕ 关闭该会话，其余会话自动前移压实，腾出的窗格显示首页。开启「同步输入」后，焦点终端敲入的命令同时广播到其他窗格的会话执行。") +
       sec("⑦ 侧边栏与弹窗",
         "左上角 <b>« / »</b> 折叠/展开侧边栏，分隔条可拖宽。工具弹窗默认 720px、可拖拽改大小，每个工具分别记住上次的尺寸（重启后仍生效），关闭按钮在右下角；点遮罩不会关闭，已填内容与已启动的服务在关闭弹窗后仍保留（程序退出才清理）。") +
       sec("⑧ 工具菜单",
-        "<b>网络/文件服务</b>：HTTP / FTP / TFTP 文件服务、TCP/UDP 调试助手、串口网络透传，可一键启停并显示运行状态。<b>协议调试</b>：Modbus RTU / TCP 主站请求与从站/服务器模拟（支持 01/02/03/04/05/06/0F/10 功能码、寄存器在线读写）、CRC 校验计算。<b>数据工具</b>：JSON/INI/XML/TOML 格式化、HEX 编辑器（支持整行编辑）、<b>浮点数 ↔ 十六进制</b>（float32/float64 双向转换，符号/指数/尾数分色）。<b>其他</b>：二维码/条码、IP 查询（留空查本机）、域名解析。") +
+        "<b>网络/文件服务</b>：HTTP / FTP / TFTP 文件服务、TCP/UDP 调试助手、串口网络透传，可一键启停并显示运行状态。<b>协议调试</b>：Modbus RTU / TCP 主站请求与从站/服务器模拟（支持 01/02/03/04/05/06/0F/10 功能码、寄存器在线读写）、CRC 校验计算。<b>数据工具</b>：JSON/INI/XML/TOML 格式化、HEX 编辑器（支持整行编辑）、<b>浮点数 ↔ 十六进制</b>（float32/float64 双向转换，符号/指数/尾数分色）。<b>其他</b>：二维码/条码、IP 查询（留空查本机）、域名解析。工具可在「选项 → 快捷键设置」里配置快捷键，软件内任意位置按键即可打开/关闭工具弹窗。") +
       sec("⑨ 数据目录（重装不丢）",
         "「选项 → 数据目录」可把整个数据目录（含 WebView2 的 localStorage）放到其他盘符/目录，新目录下建立 com.xhj.smartxterm 子目录。切换时建议先「复制旧数据」，再选新目录并重启生效；复制后下次启动会自动清理旧默认目录（没选复制则旧数据保留）。重装系统后只要该目录保留，历史连接/快捷命令/主题/指纹等全部还在。<b>不设置时行为与原来完全相同</b>，仍用系统默认目录。「恢复默认目录」只取消设置，不删除已复制的数据。") +
       sec("⑩ 状态条与安全",
@@ -4801,7 +4962,7 @@ function initQuickTools() {
   QT_GROUPS.forEach(([gname, items], gi) => {
     if (gi > 0) html += '<span class="qt-sep" title="' + gname + '"></span>';
     for (const [menuId, icon, title, kind] of items) {
-      html += `<button type="button" class="qt-btn" data-open="${menuId}" title="${title}" aria-label="${title}">` +
+      html += `<button type="button" class="qt-btn" data-open="${menuId}" data-title="${title}" title="${title}" aria-label="${title}">` +
         `<span class="qt-ico">${icon}</span>` +
         (kind ? `<i class="qt-dot" id="qt-dot-${kind}" hidden></i>` : "") + `</button>`;
     }
@@ -4812,3 +4973,210 @@ function initQuickTools() {
   });
 }
 initQuickTools();
+
+// ---------------------------------------------------------------- 工具快捷键（快速打开/关闭小工具弹窗）
+// 存储：tool_hotkeys = { 菜单项 id: 快捷键 }；生效范围 = 软件窗口内任意位置
+// （输入框/弹窗打开时忽略；终端内由 hotkeyDispatch 统一处理）。
+// 行为：该工具弹窗已打开 → 关闭；未打开 → 打开（复用菜单项 onclick）。
+const TOOL_HK_KEY = "tool_hotkeys";
+// 菜单项 id → 弹窗 sticky key（uiDialog 打在 modal-body 上，用于判断弹窗是否当前工具）
+const TOOL_STICKY = {
+  "tool-b64": "base64", "tool-aes": "aes", "tool-rsa": "rsa",
+  "tool-md5": "hash-md5", "tool-sha256": "hash-sha256", "tool-sha512": "hash-sha512",
+  "tool-json": "fmt-json", "tool-ini": "fmt-ini", "tool-xml": "fmt-xml", "tool-toml": "fmt-toml",
+  "tool-hexedit": "hex", "tool-barcode": "qr", "tool-pcalc": "pcalc", "tool-timestamp": "timestamp",
+  "tool-ipquery": "ip", "tool-dns": "dns", "tool-modbus-rtu": "modbus-rtu", "tool-modbus-tcp": "modbus-tcp",
+  "tool-crc": "crc", "tool-floathex": "floathex", "tool-tcpudp": "tcpudp", "tool-netserial": "netserial",
+  "tool-http": "svc-http", "tool-ftp": "svc-ftp", "tool-tftp": "svc-tftp",
+};
+function loadToolHotkeys() {
+  try {
+    const m = JSON.parse(localStorage.getItem(TOOL_HK_KEY) || "{}");
+    return m && typeof m === "object" ? m : {};
+  } catch (e) { return {}; }
+}
+function saveToolHotkeys(m) { localStorage.setItem(TOOL_HK_KEY, JSON.stringify(m)); }
+function toolHotkeyHit(hk) {
+  const m = loadToolHotkeys();
+  for (const k of Object.keys(m)) if (m[k] === hk) return k;
+  return null;
+}
+function toggleToolByKind(kind) {
+  const mi = $(kind);
+  if (!mi || typeof mi.onclick !== "function") return;
+  const sticky = TOOL_STICKY[kind];
+  const body = $("modal-body");
+  if (sticky && !$("modal-mask").hidden && body && body.dataset.sticky === sticky) {
+    $("modal-close").click();   // 已打开同一工具：关闭
+    return;
+  }
+  mi.onclick();                 // 未打开：打开
+}
+// 软件级监听：非终端区域（SFTP/首页/侧栏）也能触发工具快捷键；输入框与弹窗打开时忽略
+document.addEventListener("keydown", (ev) => {
+  if (ev.repeat) return;
+  const mask = $("modal-mask");
+  if (mask && !mask.hidden) return;
+  const t = ev.target;
+  if (t && t.closest && t.closest(".xterm")) return;        // 终端内已由 hotkeyDispatch 处理
+  if (t && (t.isContentEditable || (t.closest && t.closest("input, textarea, select")))) return;
+  const hk = hkFromEvent(ev);
+  if (!hk) return;
+  const kind = toolHotkeyHit(hk);
+  if (!kind) return;
+  ev.preventDefault();
+  toggleToolByKind(kind);
+});
+// 快捷工具栏按钮悬浮名附带键位提示
+function renderQuickToolTitles() {
+  const m = loadToolHotkeys();
+  document.querySelectorAll("#quick-tools .qt-btn").forEach((b) => {
+    const base = b.dataset.title || b.title || "";
+    const hk = m[b.dataset.open];
+    b.title = hk ? `${base}（快捷键 ${hk}）` : base;
+  });
+}
+renderQuickToolTitles();
+
+// ---------------------------------------------------------------- 快捷键设置（选项 → 快捷键设置）
+// 左列：工具快捷键（打开/关闭工具弹窗，软件内生效）；右列：命令快捷键（终端聚焦时执行）。
+// 录制交互共用一套全局捕获（hkRefreshFn 回调按 hkRecTarget 刷新对应行）。
+let toolHkDraft = {};      // 工具绑定草稿（确定时写入 localStorage）
+let cmdHkList = [];        // 命令绑定草稿（确定时写回 quick_cmds）
+let hkRecTarget = null;    // 正在录制的行：{type:"tool",kind} / {type:"cmd",idx}
+$("mi-hotkeys").onclick = () => openHotkeySettingsDialog();
+
+async function openHotkeySettingsDialog() {
+  toolHkDraft = { ...loadToolHotkeys() };
+  cmdHkList = loadCmds();
+  const cmdGroups = loadCmdGroups();
+
+  const toolRowHtml = (menuId, icon, title) =>
+    `<div class="thk-row" data-tkind="${menuId}">` +
+      `<span class="thk-ico">${icon}</span>` +
+      `<span class="thk-name" title="${esc(title)}">${esc(title)}</span>` +
+      `<span class="hk-show">${esc(toolHkDraft[menuId] || "未设置")}</span>` +
+      `<button type="button" class="btn small thk-rec" data-ttype="tool" data-tkind="${menuId}">⌨ 录制</button>` +
+      `<button type="button" class="btn small thk-clr" data-ttype="tool" data-tkind="${menuId}">清除</button>` +
+      `<span class="hk-warn"></span>` +
+    `</div>`;
+  const cmdRowHtml = (c, idx) =>
+    `<div class="thk-row" data-cidx="${idx}">` +
+      `<span class="thk-ico">${esc(cmdIcon(c))}</span>` +
+      `<span class="thk-name" title="${esc(c.cmd)}">${esc(cmdLabel(c))}</span>` +
+      `<span class="hk-show">${esc(c.hotkey || "未设置")}</span>` +
+      `<button type="button" class="btn small thk-rec" data-ttype="cmd" data-cidx="${idx}">⌨ 录制</button>` +
+      `<button type="button" class="btn small thk-clr" data-ttype="cmd" data-cidx="${idx}">清除</button>` +
+      `<span class="hk-warn"></span>` +
+    `</div>`;
+  let toolHtml = "";
+  QT_GROUPS.forEach(([gname, items]) => {
+    toolHtml += `<div class="thk-group">${esc(gname)}</div>`;
+    for (const [menuId, icon, title] of items) toolHtml += toolRowHtml(menuId, icon, title);
+  });
+  let cmdHtml = "";
+  for (const g of cmdGroups) {
+    const items = cmdHkList.map((c, i) => ({ c, i })).filter((x) => (x.c.group || "default") === g.id);
+    if (!items.length) continue;
+    cmdHtml += `<div class="thk-group">${esc(g.name)}</div>`;
+    for (const { c, i } of items) cmdHtml += cmdRowHtml(c, i);
+  }
+  const html =
+    `<div class="dlg-msg" style="text-align:left;">命令快捷键：终端聚焦时按下执行该命令；工具快捷键：软件内任意位置（输入框除外）按下打开/关闭该工具弹窗。` +
+    `支持 Ctrl/Alt(+Shift)+字母/数字 与 F1~F12；Ctrl+C、Ctrl+V 被复制粘贴占用。同类重复绑定保存时自动改绑。</div>` +
+    `<div class="hk-cols">` +
+      `<div class="hk-col"><div class="hk-col-title">🖥 工具（打开 / 关闭弹窗）</div><div class="thk-list">${toolHtml}</div></div>` +
+      `<div class="hk-col"><div class="hk-col-title">⚡ 快捷命令（终端聚焦时执行）</div><div class="thk-list">${cmdHtml}</div></div>` +
+    `</div>`;
+
+  const p = uiDialog({ title: "快捷键设置", okText: "保存", cancel: true, html, width: 1040 });
+  const rowEl = (target) => target.type === "tool"
+    ? document.querySelector(`.thk-row[data-tkind="${target.kind}"]`)
+    : document.querySelector(`.thk-row[data-cidx="${target.idx}"]`);
+  const titleOfTool = (kind) => {
+    const el = document.querySelector(`.thk-row[data-tkind="${kind}"] .thk-name`);
+    return el ? el.textContent : kind;
+  };
+  const hkOf = (target) => target.type === "tool"
+    ? (toolHkDraft[target.kind] || "")
+    : (cmdHkList[target.idx] ? cmdHkList[target.idx].hotkey : "");
+  const refreshRow = (target, msg) => {
+    const row = rowEl(target);
+    if (!row) return;
+    const hk = hkOf(target);
+    row.querySelector(".hk-show").textContent = hk || "未设置";
+    const warn = row.querySelector(".hk-warn");
+    if (msg) { warn.textContent = msg; return; }
+    if (!hk) { warn.textContent = ""; return; }
+    if (target.type === "tool") {
+      const owner = Object.keys(toolHkDraft).find((k) => k !== target.kind && toolHkDraft[k] === hk);
+      if (owner) { warn.textContent = `⚠ 与「${titleOfTool(owner)}」重复，保存后改绑到本工具`; return; }
+      const cmd = cmdHkList.find((x) => x.hotkey === hk);
+      warn.textContent = cmd ? `⚠ 命令「${cmdLabel(cmd)}」同键：终端内执行命令，终端外开关本工具` : "";
+    } else {
+      const owner = cmdHkList.find((x, i) => i !== target.idx && x.hotkey === hk);
+      if (owner) { warn.textContent = `⚠ 与「${cmdLabel(owner)}」重复，保存后改绑到本命令`; return; }
+      const tk = toolHotkeyHit(hk);
+      warn.textContent = tk ? `⚠ 工具「${titleOfTool(tk)}」同键：终端内执行命令，终端外开关工具` : "";
+    }
+  };
+
+  document.querySelectorAll(".thk-rec").forEach((btn) => {
+    btn.onclick = () => {
+      hkStartRec();
+      btn.textContent = "按下快捷键…（Esc 取消）";
+      btn.classList.add("rec");
+      hkRecTarget = btn.dataset.ttype === "cmd"
+        ? { type: "cmd", idx: Number(btn.dataset.cidx) }
+        : { type: "tool", kind: btn.dataset.tkind };
+      btn.textContent = "按下快捷键…（Esc 取消）";
+      btn.classList.add("rec");
+      hkRefreshFn = (msg) => {
+        if (!msg && pickedHotkey && hkRecTarget) {
+          if (hkRecTarget.type === "tool") {
+            for (const k of Object.keys(toolHkDraft)) {           // 同类互斥：解除其他工具的同键
+              if (k !== hkRecTarget.kind && toolHkDraft[k] === pickedHotkey) {
+                delete toolHkDraft[k];
+                refreshRow({ type: "tool", kind: k }, "");
+              }
+            }
+            toolHkDraft[hkRecTarget.kind] = pickedHotkey;
+          } else {
+            cmdHkList.forEach((c, i) => {                          // 同类互斥：解除其他命令的同键
+              if (i !== hkRecTarget.idx && c.hotkey === pickedHotkey) {
+                c.hotkey = "";
+                refreshRow({ type: "cmd", idx: i }, "");
+              }
+            });
+            if (cmdHkList[hkRecTarget.idx]) cmdHkList[hkRecTarget.idx].hotkey = pickedHotkey;
+          }
+        }
+        refreshRow(hkRecTarget, msg);
+      };
+    };
+  });
+  document.querySelectorAll(".thk-clr").forEach((btn) => {
+    btn.onclick = () => {
+      const target = btn.dataset.ttype === "cmd"
+        ? { type: "cmd", idx: Number(btn.dataset.cidx) }
+        : { type: "tool", kind: btn.dataset.tkind };
+      if (target.type === "tool") delete toolHkDraft[target.kind];
+      else if (cmdHkList[target.idx]) cmdHkList[target.idx].hotkey = "";
+      refreshRow(target, "");
+    };
+  });
+
+  const r = await p;
+  hkRecording = false;
+  hkRefreshFn = null;
+  hkRecTarget = null;
+  if (!r) return;
+  saveToolHotkeys(toolHkDraft);
+  saveCmds(cmdHkList);
+  renderCmds();
+  renderCmdBar();
+  renderQuickToolTitles();
+  const nTool = Object.keys(toolHkDraft).length;
+  const nCmd = cmdHkList.filter((c) => c.hotkey).length;
+  stNotify(`快捷键已保存：工具 ${nTool} 个、命令 ${nCmd} 个`);
+}

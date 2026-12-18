@@ -845,6 +845,24 @@ input:focus, select:focus {
   background: var(--term-canvas-bg, var(--term-bg));
 }
 .xterm-box { height: 100%; }
+/* 终端右下角「滚动到底部」悬浮按钮：不在底部时显示 */
+#btn-scroll-bottom {
+  position: absolute;
+  right: 20px;
+  bottom: 20px;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: none;
+  background: var(--accent);
+  color: #fff;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  z-index: 20;
+  opacity: 0.85;
+}
+#btn-scroll-bottom:hover { opacity: 1; }
 #drop-mask {
   position: absolute;
   inset: 0;
@@ -1120,6 +1138,36 @@ input:focus, select:focus {
   padding: 0 4px;
   line-height: 14px;
 }
+/* 快捷键徽标：侧栏命令项与命令条按钮共用 */
+.cmd-hk {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  border-radius: 3px;
+  padding: 0 4px;
+  line-height: 14px;
+  white-space: nowrap;
+}
+.cmd-btn .cmd-hk { margin-left: 6px; }
+/* 命令弹窗里的快捷键录制行 */
+.hk-row { display: flex; align-items: center; gap: 8px; margin: 2px 0 4px; }
+.hk-show { font-size: 12.5px; font-weight: 600; color: var(--accent); min-width: 72px; }
+.hk-warn { font-size: 11px; color: #d19a66; flex: 1; min-width: 0; }
+#dlg-hk-btn.rec { background: var(--accent); color: #fff; }
+.dlg-hint { font-size: 11px; color: var(--text-dim); line-height: 1.5; margin-top: 2px; }
+/* 快捷键设置：左列工具 / 右列命令 */
+.hk-cols { display: flex; gap: 14px; align-items: stretch; }
+.hk-col { flex: 1; min-width: 0; }
+.hk-col-title { font-weight: 600; color: var(--accent); font-size: 13px; margin: 2px 0 6px; }
+/* 工具快捷键设置列表 */
+.thk-list { max-height: 54vh; overflow-y: auto; text-align: left; margin-top: 6px; padding-right: 2px; }
+.thk-group { font-weight: 600; color: var(--accent); font-size: 12.5px; margin: 8px 0 2px; }
+.thk-row { display: flex; align-items: center; gap: 8px; padding: 3px 0; }
+.thk-ico { width: 20px; text-align: center; flex-shrink: 0; }
+.thk-name { flex: 2; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.thk-row .hk-show { min-width: 92px; }
+.thk-row .hk-warn { flex: 2; }
 
 /* 快捷命令行内操作图标：编辑 / 删除，常驻淡色，hover 高亮 */
 .cmd-item .cmd-edit, .cmd-item .side-x {

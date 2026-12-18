@@ -6,6 +6,31 @@
 
 ---
 
+## [v3.1.0] - 2026-12-18
+
+### 新增
+
+- **快捷键系统**：快捷键绑定到快捷命令条目（可选 `hotkey` 字段，随命令导入/导出）与工具菜单
+  - **命令快捷键**：终端聚焦时按下立即执行该命令（自动执行带回车、手动命令仅输入，同步输入开启时同样广播）
+  - **工具快捷键**：软件窗口内任意位置（输入框/弹窗打开时忽略）按下即可**打开 / 关闭**该工具弹窗，通过弹窗 sticky 标记精确判断，覆盖全部 24 个工具
+  - **「选项 → 快捷键设置」**：双栏管理界面（左列工具、右列命令），录制式设键——单独按 Ctrl/Alt/Shift 不中断（按钮提示已按住的修饰键），松开未按主键、点击任意处、6 秒超时三重保险自动取消，录制态绝无卡死键盘的可能；Ctrl+C / Ctrl+V 被复制粘贴占用不可绑定；同类重复绑定保存时自动改绑，命令与工具同键提示"终端内执行命令、终端外开关工具"
+  - 侧栏命令项与命令条按钮显示键位徽标，快捷工具栏悬浮提示附带键位
+- **滚动到底悬浮按钮**：终端视口不在底部时右下角显示 ▼ 圆形按钮，点击跳到底部并焦点回终端；写入回调 + 滚动事件 + 400ms 兜底轮询三路同步显隐（rAF 节流），备用屏（vim/htop）下不显示
+
+### 优化
+
+- **关键词高亮词表扩充**（MobaXterm 风格开发常用词，保持词边界匹配防误报）：
+  - 错误粗红：not found / no such / timed out / timeout / unreachable / refused / forbidden / unauthorized / unexpected / missing / unknown / exception / traceback / segmentation fault / segfault / killed / out of memory / broken pipe / aborted / corrupted / illegal / dead
+  - 警告粗黄：deprecated / obsolete / retry(ing) / skip(ping/ped) / pending / inactive / stale
+  - 成功绿：done / ok / passed / ready / connected / established / listening / started / running / active / enabled / available / healthy / successfully
+  - debug 组补 verbose / trace；帧尾半词暂存同步适配跨帧截断的短语
+
+### 移除
+
+- **配色注入功能**：终端只渲染服务器自身颜色输出（服务器 shell 配置了彩色 `ls` / 提示符就显示，没有则不上色）+ 本地关键词高亮，不再向服务器发送任何初始化命令；「终端外观」弹窗移除对应勾选框。移除原因：注入命令在慢速嵌入式设备上与登录输出交错、回显折行导致静默匹配失败，会出现"注入源码"整段乱屏，且实测 MobaXterm 等软件的彩色同样来自会话级注入，与部分用户习惯不符，故按"系统有就显示、没有不上色"的原则移除
+
+---
+
 ## [v3.0.0] - 2026-12-18
 
 ### 修复
@@ -249,4 +274,4 @@ opt-level = "z" + fat LTO + panic = "abort" + strip，配合单 codegen unit，e
 
 ---
 
-**从 v1.0.0 到 v3.0.0，感谢每一条反馈。** 有问题欢迎提 Issue。
+**从 v1.0.0 到 v3.1.0，感谢每一条反馈。** 有问题欢迎提 Issue。
