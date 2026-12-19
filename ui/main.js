@@ -2364,20 +2364,22 @@ function renderList(entries) {
   }
 }
 
-// SFTP 列表右键菜单：条目上带下载/重命名/删除，全部含刷新/上传（与工具栏按钮一致）
+// SFTP 列表右键菜单：条目上带下载/重命名/删除；全部含新建目录/刷新/上传文件/上传目录
+// （操作按钮已移除，右键菜单是唯一入口；空白处右键同样可用）
 function sftpCtxMenu(hasSel) {
   const items = [];
   if (hasSel) {
     items.push(
-      { label: "⬇ 下载", fn: () => $("btn-download").onclick() },
-      { label: "✎ 重命名", fn: () => $("btn-rename").onclick() },
-      { label: "🗑 删除", fn: () => $("btn-delete").onclick() },
+      { label: "⬇ 下载", fn: () => sftpDownloadSel() },
+      { label: "✎ 重命名", fn: () => sftpRename() },
+      { label: "🗑 删除", fn: () => sftpDelete() },
     );
   }
   items.push(
+    { label: "📁 新建目录", fn: () => sftpMkdir() },
     { label: "⟳ 刷新", fn: () => $("btn-refresh").onclick() },
-    { label: "⬆ 上传文件", fn: () => $("btn-upload").onclick() },
-    { label: "📁 上传目录", fn: () => $("btn-upload-dir").onclick() },
+    { label: "⬆ 上传文件", fn: () => sftpUploadFiles() },
+    { label: "📂 上传目录", fn: () => sftpUploadDir() },
   );
   return items;
 }
@@ -2489,7 +2491,7 @@ $("ck-sysmon").onchange = () => {
   }
 };
 
-$("btn-mkdir").onclick = async () => {
+async function sftpMkdir() {
   const s = curSession();
   if (!s) return;
   const name = await uiPrompt("新建目录", "", "输入新目录名称：");
@@ -2498,11 +2500,11 @@ $("btn-mkdir").onclick = async () => {
     await invoke("sftp_mkdir", { id: s.id, path: joinPath(s.curPath, name) });
     await loadDir(s.curPath);
   } catch (e) { uiAlert("创建失败", String(e)); }
-};
+}
 
-$("btn-rename").onclick = async () => {
+async function sftpRename() {
   const s = curSession();
-  if (!s || !s.selEntry) { uiAlert("提示", "请先选中一个条目"); return; }
+  if (!s || !s.selEntry) { uiAlert("提示", "请先右键选中一个条目"); return; }
   const newName = await uiPrompt("重命名", s.selEntry.name);
   if (!newName || newName === s.selEntry.name) return;
   try {
@@ -2513,11 +2515,11 @@ $("btn-rename").onclick = async () => {
     });
     await loadDir(s.curPath);
   } catch (e) { uiAlert("重命名失败", String(e)); }
-};
+}
 
-$("btn-delete").onclick = async () => {
+async function sftpDelete() {
   const s = curSession();
-  if (!s || !s.selEntry) { uiAlert("提示", "请先选中一个条目"); return; }
+  if (!s || !s.selEntry) { uiAlert("提示", "请先右键选中一个条目"); return; }
   if (!(await uiConfirm("删除确认", `确认删除远程${s.selEntry.is_dir ? "目录" : "文件"}「${s.selEntry.name}」？`, "删除"))) return;
   try {
     await invoke("sftp_remove", {
@@ -2527,7 +2529,7 @@ $("btn-delete").onclick = async () => {
     });
     await loadDir(s.curPath);
   } catch (e) { uiAlert("删除失败", String(e)); }
-};
+}
 
 async function downloadEntry(f) {
   const s = curSession();
@@ -2555,11 +2557,11 @@ async function downloadEntry(f) {
   }
   xferEnd();
 }
-$("btn-download").onclick = () => {
+function sftpDownloadSel() {
   const s = curSession();
-  if (!s || !s.selEntry) { uiAlert("提示", "请先选中一个条目"); return; }
+  if (!s || !s.selEntry) { uiAlert("提示", "请先右键选中一个条目"); return; }
   downloadEntry(s.selEntry);
-};
+}
 
 async function uploadOne(sessionId, localPath, remoteDir) {
   const name = localPath.replace(/^.*[\\/]/, "");
@@ -2578,10 +2580,10 @@ async function uploadOne(sessionId, localPath, remoteDir) {
   return ok;
 }
 
-$("btn-upload").onclick = async () => {
+async function sftpUploadFiles() {
   const s = curSession();
   if (!s || s.closed) { uiAlert("提示", "无可用会话"); return; }
-  const files = await invoke("pick_files", { title: "选择要上传的文件（文件夹请用「传目录」或直接拖入）" });
+  const files = await invoke("pick_files", { title: "选择要上传的文件（文件夹请用「上传目录」或直接拖入）" });
   if (!files || files.length === 0) return;
   busyUploading = true;
   for (const f of files) {
@@ -2589,10 +2591,10 @@ $("btn-upload").onclick = async () => {
   }
   busyUploading = false;
   await loadDir(s.curPath);
-};
+}
 
-// 传目录：选一个本地文件夹，递归上传整个目录树（后端在当前远程目录下创建同名目录）
-$("btn-upload-dir").onclick = async () => {
+// 上传目录：选一个本地文件夹，递归上传整个目录树（后端在当前远程目录下创建同名目录）
+async function sftpUploadDir() {
   const s = curSession();
   if (!s || s.closed) { uiAlert("提示", "无可用会话"); return; }
   const folder = await invoke("pick_folder", { title: "选择要上传的文件夹（递归上传）" });
@@ -2601,7 +2603,7 @@ $("btn-upload-dir").onclick = async () => {
   await uploadOne(s.id, folder, s.curPath);
   busyUploading = false;
   await loadDir(s.curPath);
-};
+}
 
 // ---------------------------------------------------------------- 传输取消（上传/下载、单文件/目录通用）
 

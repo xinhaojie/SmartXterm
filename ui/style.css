@@ -1015,14 +1015,6 @@ input:focus, select:focus {
 #sftp-head .sh-size-col { flex: 0 0 76px; text-align: right; }
 .sh-arrow { font-style: normal; font-size: 10px; }
 
-.ops-row {
-  display: flex;
-  gap: 4px;
-  padding: 5px 6px;
-  border-top: 1px solid var(--border);
-}
-.ops-row .btn { flex: 1; padding: 0 4px; }
-
 /* ============ 服务器状态条（终端下方） ============ */
 #sysbar {
   display: flex;
