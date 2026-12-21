@@ -400,6 +400,40 @@ listen("ssh-data", (e) => {
   if (!s) return;
   const text = s.dec.decode(b64ToBytes(e.payload.data), { stream: true });
 
+  // 注入命令回显吞噬：手动注入是前端发出的命令，其 tty 回显与发送内容逐字符相同；
+  // 匹配到完整命令后整段吞掉（静默执行），只渲染其后的正常输出。
+  // 匹配前去掉 \r/\n：长命令回显会被终端按宽度折行，逐字匹配会失败（表现为
+  // 注入"源码"整段显示在屏幕上）；3 秒未匹配则放弃吞噬、照常显示，兜底不丢数据
+  if (s.injectEcho) {
+    const ie = s.injectEcho;
+    if (Date.now() - ie.since > 3000) {
+      s.injectEcho = null;
+      ensureTerm(s).write(kwFilter(s, ie.buf), () => calibrateCdFromScreen(s));
+      logAppend(s, stripAnsi(ie.buf));
+    } else {
+      ie.buf += text;
+      const flat = ie.buf.replace(/[\r\n]/g, "");
+      const i = flat.indexOf(ie.cmd);
+      if (i !== -1) {
+        let fi = 0, raw = 0;
+        while (raw < ie.buf.length && fi < i + ie.cmd.length) {
+          const ch = ie.buf[raw];
+          if (ch === "\r" || ch === "\n") { raw++; continue; }
+          fi++; raw++;
+        }
+        const rest = ie.buf.slice(raw);
+        s.injectEcho = null;
+        if (rest) {
+          const plain = stripAnsi(rest);
+          if (s.cdProbe) collectPwdProbe(s, plain);
+          ensureTerm(s).write(kwFilter(s, rest), () => calibrateCdFromScreen(s));
+          logAppend(s, plain);
+        }
+      }
+      return;   // 等待/吞噬期间不渲染
+    }
+  }
+
   if (zmFilter(s, text)) return;   // ZMODEM 帧流：吞掉不渲染，防乱码卡死
   const plain = stripAnsi(text);
   // 第 3 层 pwd 兜底：cd 后若提示符提不到路径，会发一条带标记的命令，从回显里抓绝对路径
@@ -429,6 +463,7 @@ listen("ssh-closed", (e) => {
   if (s) {
     s.closed = true;
     if (s.zm) { clearTimeout(s.zmTimer); s.zmTimer = null; s.zm = null; }   // 清理 ZMODEM 过滤态
+    s.injectEcho = null;   // 清理注入回显吞噬态
     showReconnectHint(s);
   }
   invoke("sysmon_stop", { id: e.payload.id }).catch(() => {});
@@ -801,7 +836,7 @@ function termWidth(str) {
 }
 
 // 软件版本号：初始化时由后端 app_version 覆盖为准确值；默认值仅用于后端尚未返回的极早时刻
-let APP_VERSION = "3.1.0";
+let APP_VERSION = "3.2.0";
 
 // SmartXterm 欢迎框（MobaXterm 风格）：ASCII 方框 + 居中标题 + 缩进条目 + 绿色标记 + 蓝色链接。
 // 尺寸：框总宽 72 列，终端里左右各留 4 列（4 + 72 + 4 = 80，与终端最小 80 列一一对应）。
@@ -4362,8 +4397,42 @@ $("mi-restore-cmds").onclick = async () => {
   restoreBuiltinCmds();
 };
 
+// ---------------------------------------------------------------- 手动注入彩色终端（按钮触发，SSH / 串口通用）
+// 用户点击「注入彩色终端」时向当前会话发送一组颜色别名 + 彩色提示符：
+// 只改当前 shell 的运行时环境（alias / PS1），不写任何服务器配置文件，断开即失效。
+// 核心安全集（GNU ls/grep 全版本支持 --color=auto），egrep/fgrep 映射到 grep -E/-F；
+// diff/ip/dmesg/lsblk 的 --color 仅较新版本支持，先试运行探测（失败返回非零），支持才定义别名。
+// PS1 仅在 bash 下覆盖（条件保护，zsh/ash 不受影响），只加颜色不改结构
+// （仍为 \u@\h:\w\$，SFTP cd 提示符校准的路径解析不受影响）。
+function buildColorInjectCmd() {
+  return "alias ls='ls --color=auto';alias ll='ls -l --color=auto';alias la='ls -A --color=auto';" +
+    "alias grep='grep --color=auto';alias egrep='grep -E --color=auto';alias fgrep='grep -F --color=auto';" +
+    "diff --color=auto /dev/null /dev/null >/dev/null 2>&1 && alias diff='diff --color=auto';" +
+    "ip -color=auto link >/dev/null 2>&1 && alias ip='ip -color=auto';" +
+    "dmesg --color=auto >/dev/null 2>&1 && alias dmesg='dmesg --color=auto';" +
+    "lsblk --color=auto >/dev/null 2>&1 && alias lsblk='lsblk --color=auto';" +
+    "[ -n \"$BASH_VERSION\" ] && PS1='\\[\\e[01;32m\\]\\u@\\h\\[\\e[0m\\]:\\[\\e[01;34m\\]\\w\\[\\e[0m\\]\\$ ';";
+}
+
+// 每次点击都真正发送一次（无"已注入"缓存），重复点击可重新注入。
+// 本地 PowerShell / WSL 会话跳过（本地终端本身有颜色，无需也不应注入）。
+function injectColorNow() {
+  const s = curSession();
+  if (!s || s.closed) { stNotify("请先连接一个 SSH 或串口会话", true); return; }
+  if (s.local) { stNotify("本地终端无需注入颜色", true); return; }
+  const cmd = buildColorInjectCmd();
+  s.injectEcho = { cmd, buf: "", since: Date.now() };   // 回显吞噬：即使设备不回显，3 秒后自动放弃
+  invoke("ssh_send", { id: s.id, data: cmd + "\r" }).catch((e) => {
+    s.injectEcho = null;
+    stNotify(`注入失败：${e}`, true);
+  });
+  stNotify(`已向${s.serial ? "串口" : "SSH"}会话注入彩色终端（仅当前会话有效）`);
+  if (s.term) s.term.focus();
+}
+$("btn-inject-color").onclick = injectColorNow;
+
 // ---------------------------------------------------------------- 终端外观设置（背景色/字体颜色/字体/字号，localStorage 持久化）
-// 注：配色注入功能已移除——终端只渲染服务器自身输出（有配置就有颜色）+ 本地关键词高亮。
+// 注：配色注入已改为终端标题栏的「注入彩色终端」按钮，点击手动触发，不再自动注入。
 
 const TERM_APPEARANCE_KEY = "term_appearance";
 // 字体下拉：显示名 → CSS font-family 栈
