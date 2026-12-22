@@ -440,6 +440,7 @@ listen("ssh-data", (e) => {
   if (s.cdProbe) collectPwdProbe(s, plain);
   writeTerm(s, kwFilter(s, text));   // cd 校准窗口内才挂写入回调
   logAppend(s, plain);
+  markSessionUnread(s);
 });
 
 listen("ssh-info", (e) => {
@@ -836,7 +837,7 @@ function termWidth(str) {
 }
 
 // 软件版本号：初始化时由后端 app_version 覆盖为准确值；默认值仅用于后端尚未返回的极早时刻
-let APP_VERSION = "3.2.0";
+let APP_VERSION = "3.3.0";
 
 // SmartXterm 欢迎框（MobaXterm 风格）：ASCII 方框 + 居中标题 + 缩进条目 + 绿色标记 + 蓝色链接。
 // 尺寸：框总宽 72 列，终端里左右各留 4 列（4 + 72 + 4 = 80，与终端最小 80 列一一对应）。
@@ -1227,6 +1228,22 @@ function moveSession(srcId, dstId, before) {
   for (const [k, v] of entries) sessions.set(k, v);
 }
 
+// 后台会话收到新数据：标签名后绿灯闪烁。只更新状态而不重绘整个标签栏（数据洪流下避免开销）。
+// 用户选中该会话（activateTab）时熄灭；没收到新数据始终熄灭。
+function markSessionUnread(s) {
+  if (!s || s.id === activeId || s.closed) return;
+  if (s.unread) return;                       // 已在闪烁，无需重复改 DOM
+  s.unread = true;
+  const flash = document.querySelector(`#tabbar .tab[data-sid="${s.id}"] .tab-flash`);
+  if (flash) flash.classList.add("on");
+}
+function clearSessionUnread(s) {
+  if (!s || !s.unread) return;
+  s.unread = false;
+  const flash = document.querySelector(`#tabbar .tab[data-sid="${s.id}"] .tab-flash`);
+  if (flash) flash.classList.remove("on");
+}
+
 function renderTabs() {
   tabbar.innerHTML = "";
   // 首页标签（固定在最左，不参与拖动）
@@ -1239,6 +1256,7 @@ function renderTabs() {
   for (const s of sessions.values()) {
     const t = document.createElement("div");
     t.className = "tab" + (activeId === s.id ? " active" : "") + (s.closed ? " closed" : "");
+    t.dataset.sid = String(s.id);
     t.title = s.desc + (s.closed ? "（已断开）" : "") + "（可拖动排序）";
     t.draggable = true;
     const dot = document.createElement("span");
@@ -1246,6 +1264,10 @@ function renderTabs() {
     const label = document.createElement("span");
     label.className = "tab-label";
     label.textContent = s.desc;
+    // 后台收到新数据：标签名后绿色闪烁圆点，选中该标签后熄灭（由 s.unread 控制显隐）
+    const flash = document.createElement("span");
+    flash.className = "tab-flash" + (s.unread ? " on" : "");
+    flash.title = "后台有新输出";
     const x = document.createElement("span");
     x.className = "tab-x";
     x.title = "关闭";
@@ -1253,6 +1275,7 @@ function renderTabs() {
     x.onclick = (ev) => { ev.stopPropagation(); closeSession(s.id); };
     t.appendChild(dot);
     t.appendChild(label);
+    t.appendChild(flash);
     t.appendChild(x);
     t.onclick = () => activateTab(s.id);
     // 拖动排序：dragstart 记录来源，drop 时按目标标签中点前后插入
@@ -1300,6 +1323,7 @@ function activateTab(id) {
   if (paneMode > 1) syncPaneSlots(id);
   else { paneSlots = [typeof id === "number" ? id : "home"]; paneFocus = 0; }
   if (s) {
+    clearSessionUnread(s);   // 选中该会话：后台新数据绿灯熄灭
     ensureTerm(s);   // 首次激活时创建 xterm 实例（挂载由 renderPanes 完成）
     sftpPathInput.value = s.curPath;
     renderList(s.entries);
@@ -1420,6 +1444,7 @@ async function createSerialSession(p) {
     id,
     desc,
     serial: true, // 串口会话：无 SFTP / 状态监视 / cd 跟随 / 自动刷新
+    connParams: { kind: "serial", com: p.com, baud: p.baud, dataBits: p.dataBits, parity: p.parity, stopBits: p.stopBits, remark: p.remark || "" },  // 断开后按 R 重连用
     welcome: welcomeBanner(`串口 ${p.com}@${p.baud} ${p.dataBits}${p.parity === "odd" ? "O" : p.parity === "even" ? "E" : "N"}${p.stopBits} (会话 #${id})`),
     logChunks: [],
     logLen: 0,
@@ -1480,9 +1505,10 @@ function closeSession(id) {
 // 注意：不要用 ═ ─ 等制表线做视觉对齐——等宽字体里全角中文与制表符宽度不一致，
 // 终端稍窄就换行错位；纯文本短行任何宽度下都正常
 function showReconnectHint(s) {
-  if (!s || s.local || s.serial || !s.connParams || s.reconnHinted) return;
+  if (!s || s.local || !s.connParams || s.reconnHinted) return;
   s.reconnHinted = true;
-  ensureTerm(s).write(kwPlain(s, "\n[会话已断开]\n按 R 重新连接（保留历史输出），按其他键关闭当前终端\n\n"));
+  const what = s.serial ? "串口" : "会话";
+  ensureTerm(s).write(kwPlain(s, `\n[${what}已断开]\n按 R 重新连接（保留历史输出），按其他键关闭当前终端\n\n`));
 }
 
 function closedKeyHandler(s, data) {
@@ -1496,6 +1522,39 @@ async function reconnectSession(s) {
   s.reconnecting = true;
   const t = ensureTerm(s);
   const p = { ...s.connParams };
+  if (s.serial) {
+    // 串口重连：重新打开同一 COM 口（参数不变），复用原会话对象、保留历史输出
+    t.write(kwPlain(s, `[正在重连串口 ${p.com} @ ${p.baud} …]\n`));
+    let newId;
+    try {
+      newId = await invoke("serial_start", {
+        params: {
+          port: p.com, baud: p.baud, dataBits: p.dataBits,
+          parity: p.parity, stopBits: p.stopBits, flow: "none",
+        },
+      });
+    } catch (e) {
+      s.reconnecting = false;
+      t.write(kwPlain(s, `[重连失败] ${e}\n按 R 重试，按其他键关闭终端\n`));
+      return;
+    }
+    const oldId = s.id;
+    const ordered = [...sessions.entries()].map(([k, v]) => [k === oldId ? newId : k, v]);
+    sessions.clear();
+    for (const [k, v] of ordered) sessions.set(k, v);
+    s.id = newId;
+    s.closed = false;
+    s.reconnecting = false;
+    s.reconnHinted = false;
+    if (activeId === oldId) activeId = newId;
+    for (let i = 0; i < paneSlots.length; i++) if (paneSlots[i] === oldId) paneSlots[i] = newId;
+    t.write(kwPlain(s, `[已重连串口 ${p.com} (会话 #${newId})]\n`));
+    renderTabs();
+    renderPanes();
+    if (activeId === newId) setTimeout(() => { fitTerm(s); if (s.term.focus) s.term.focus(); }, 50);
+    showStatus();
+    return;
+  }
   t.write(kwPlain(s, `[正在重连 ${p.username}@${p.host}:${p.port} …]\n`));
   // 指纹已信任时 ensureHostTrust 直接返回，不弹窗；失败返回 { err } 供后续处理
   const tryConnect = async () => {

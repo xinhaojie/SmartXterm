@@ -460,6 +460,26 @@ body.side-hidden #side-splitter { display: none; }
 /* 串口会话：橙色圆点与 SSH 区分 */
 .tab-dot.serial { background: #e8a33d; }
 .tab.closed .tab-dot { background: #999; }
+/* 后台会话收到新数据：标签名后绿灯闪烁，选中后熄灭 */
+.tab-flash {
+  display: none;
+  width: 7px; height: 7px;
+  border-radius: 50%;
+  background: #2ecc71;
+  flex-shrink: 0;
+  box-shadow: 0 0 4px #2ecc71;
+}
+.tab-flash.on {
+  display: inline-block;
+  animation: tab-flash-blink 1s ease-in-out infinite;
+}
+@keyframes tab-flash-blink {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.15; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tab-flash.on { animation: none; opacity: 1; }
+}
 .tab.closed .tab-label { color: var(--text-dim); text-decoration: line-through; }
 .tab-label {
   overflow: hidden;
