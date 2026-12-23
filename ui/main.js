@@ -837,7 +837,7 @@ function termWidth(str) {
 }
 
 // 软件版本号：初始化时由后端 app_version 覆盖为准确值；默认值仅用于后端尚未返回的极早时刻
-let APP_VERSION = "3.3.0";
+let APP_VERSION = "3.4.0";
 
 // SmartXterm 欢迎框（MobaXterm 风格）：ASCII 方框 + 居中标题 + 缩进条目 + 绿色标记 + 蓝色链接。
 // 尺寸：框总宽 72 列，终端里左右各留 4 列（4 + 72 + 4 = 80，与终端最小 80 列一一对应）。
@@ -1385,11 +1385,12 @@ async function createSession(params) {
   saveHistory(params);
   renderTabs();
   renderHistory();
+  // SSH 连接成功：自动展开侧边栏并打开 SFTP 页（skipAutoLoad：随后 loadSftpHome 精确加载 home 目录）
+  setSidebarVisible(true);
+  activateSideTab("sftp", true);
   if (activeId === "home") {
     // 用户仍在首页等待连接完成：切到新会话（原行为）
     activateTab(id);
-    // 自动打开 SFTP 侧边页（skipAutoLoad：随后由 loadSftpHome 精确加载 home 目录，避免重复请求）
-    activateSideTab("sftp", true);
   }
   // 等待连接期间用户已切到其他标签：不打断其操作，SFTP 目录由 loadSftpHome 后台加载，
   // 切回本会话标签时 activateTab 会用已就绪的 s.entries 渲染
@@ -1481,8 +1482,10 @@ function closeSession(id) {
     const curIdx = paneSlots.indexOf(activeId);
     if (curIdx !== -1) paneFocus = curIdx;
   }
-  // 所有连接都关闭时，SFTP 页清空回初始状态（不再停留在上一个会话的目录）
+  // 所有连接都关闭时：自动展开侧边栏显示会话页，SFTP 页清空回初始状态（不再停留在上一个会话的目录）
   if (sessions.size === 0) {
+    setSidebarVisible(true);
+    activateSideTab("sessions");
     sftpPathInput.value = "/";
     renderList([]);
     setSftpBase("SFTP 就绪");
@@ -1690,7 +1693,7 @@ async function loadSerialPorts(prefer) {
 function syncConnTypeUI() {
   const serial = connType() === "serial";
   // 串口专用控件（端口/波特率/8N1 参数）
-  for (const id of ["lbl-com", "com-cell", "lbl-baud", "sel-baud", "lbl-data", "sel-data", "lbl-parity", "sel-parity", "lbl-stop", "sel-stop"]) $(id).hidden = !serial;
+  for (const id of ["lbl-com", "com-cell", "lbl-baud", "baud-cell", "lbl-data", "sel-data", "lbl-parity", "sel-parity", "lbl-stop", "sel-stop"]) $(id).hidden = !serial;
   // SSH 专用控件（主机/端口/用户/认证/密码区）
   for (const id of ["lbl-host", "in-host", "lbl-port", "in-port", "lbl-user", "in-user", "lbl-auth", "sel-auth", "lbl-cred", "cred-cell"]) $(id).hidden = serial;
   if (serial) {
@@ -1704,6 +1707,8 @@ function syncConnTypeUI() {
 
 $("sel-ctype").onchange = syncConnTypeUI;
 $("btn-com-refresh").onclick = () => loadSerialPorts();
+// 波特率选择「自定义…」时显示输入框
+$("sel-baud").onchange = () => { $("in-baud-custom").hidden = $("sel-baud").value !== "custom"; };
 
 // ---------------------------------------------------------------- 服务器主机指纹校验（防中间人攻击）
 const KNOWN_HOSTS_KEY = "ssh_known_hosts";
@@ -1733,9 +1738,17 @@ async function doConnect() {
   if (connType() === "serial") {
     const com = $("sel-com").value;
     if (!com) { showConnError("未检测到可用串口，请插入设备后点 ↻ 刷新"); return; }
+    // 波特率：预设直接取数字；「自定义」取输入框，校验正整数范围
+    let baud = 0;
+    if ($("sel-baud").value === "custom") {
+      baud = parseInt($("in-baud-custom").value.trim(), 10);
+      if (!(baud > 0 && baud <= 10000000)) { showConnError("请输入有效的自定义波特率（1 ~ 10000000）"); return; }
+    } else {
+      baud = parseInt($("sel-baud").value, 10) || 115200;
+    }
     const p = {
       com,
-      baud: parseInt($("sel-baud").value) || 115200,
+      baud,
       dataBits: parseInt($("sel-data").value) || 8,
       parity: $("sel-parity").value || "none",
       stopBits: parseInt($("sel-stop").value) || 1,
@@ -1861,7 +1874,12 @@ function saveGroups(g) {
 async function fillForm(h) {
   if (h.kind === "serial") {
     $("sel-ctype").value = "serial";
-    $("sel-baud").value = String(h.port);
+    // 历史波特率不在预设列表（自定义值）→ 切到「自定义」并回填输入框
+    const baud = String(h.port || "");
+    const preset = [...$("sel-baud").options].some((o) => o.value === baud);
+    if (preset) { $("sel-baud").value = baud; $("in-baud-custom").value = ""; }
+    else { $("sel-baud").value = "custom"; $("in-baud-custom").value = baud; }
+    $("in-baud-custom").hidden = !preset ? false : true;
     $("in-remark").value = h.remark || "";
     syncConnTypeUI();          // 先切出串口控件（异步枚举端口）
     loadSerialPorts(h.host);   // 枚举完成后选中历史里的端口
@@ -2371,7 +2389,7 @@ const SFTP_SORT_KEY = "sftp_sort";
 function loadSftpSort() {
   try {
     const v = JSON.parse(localStorage.getItem(SFTP_SORT_KEY) || "{}");
-    return { key: v.key === "size" ? "size" : "name", dir: v.dir === "desc" ? "desc" : "asc" };
+    return { key: ["size", "mtime"].includes(v.key) ? v.key : "name", dir: v.dir === "desc" ? "desc" : "asc" };
   } catch (e) { return { key: "name", dir: "asc" }; }
 }
 function saveSftpSort(v) { localStorage.setItem(SFTP_SORT_KEY, JSON.stringify(v)); }
@@ -2386,11 +2404,32 @@ function sortedSftpEntries(entries) {
     if (srt.key === "size") {
       r = (Number(a.size) || 0) - (Number(b.size) || 0);
       if (r === 0) r = collator.compare(a.name, b.name);
+    } else if (srt.key === "mtime") {
+      r = (Number(a.mtime) || 0) - (Number(b.mtime) || 0);
+      if (r === 0) r = collator.compare(a.name, b.name);
     } else {
       r = collator.compare(a.name, b.name);
     }
     return r * sign;
   });
+}
+
+// 文件修改时间：Unix 秒 → 本地 "MM-DD HH:MM"；无有效时间显示 "-"，完整时间放悬浮提示
+function fmtSftpMtime(ts) {
+  const n = Number(ts) || 0;
+  if (n <= 0) return "-";
+  const d = new Date(n * 1000);
+  if (isNaN(d.getTime())) return "-";
+  const p = (v) => String(v).padStart(2, "0");
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+function fmtSftpMtimeFull(ts) {
+  const n = Number(ts) || 0;
+  if (n <= 0) return "未知";
+  const d = new Date(n * 1000);
+  if (isNaN(d.getTime())) return "未知";
+  const p = (v) => String(v).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
 function updateSftpHead() {
@@ -2402,7 +2441,8 @@ function updateSftpHead() {
     el.classList.toggle("active", on);
     const arrow = el.querySelector(".sh-arrow");
     if (arrow) arrow.textContent = on ? (srt.dir === "asc" ? "▲" : "▼") : "";
-    el.title = `按${el.dataset.key === "name" ? "名称" : "大小"}${srt.dir === "asc" ? "升序" : "降序"}，点击切换`;
+    const keyName = el.dataset.key === "name" ? "名称" : el.dataset.key === "size" ? "大小" : "修改时间";
+    el.title = `按${keyName}${srt.dir === "asc" ? "升序" : "降序"}，点击切换`;
   });
 }
 
@@ -2431,8 +2471,9 @@ function renderList(entries) {
     row.innerHTML = `
       <span class="f-icon">${f.is_dir ? "📁" : "📄"}</span>
       <span class="f-name">${esc(f.name)}</span>
-      <span class="f-size">${f.is_dir ? "<dir>" : fmtSize(f.size)}</span>`;
-    row.title = `${f.name}  ${f.perms}`;
+      <span class="f-size">${f.is_dir ? "<dir>" : fmtSize(f.size)}</span>
+      <span class="f-time">${fmtSftpMtime(f.mtime)}</span>`;
+    row.title = `${f.name}  ${f.perms}  修改时间: ${fmtSftpMtimeFull(f.mtime)}`;
     row.onclick = () => {
       sftpList.querySelectorAll(".sftp-row.sel").forEach((r) => r.classList.remove("sel"));
       row.classList.add("sel");
@@ -2805,15 +2846,15 @@ window.addEventListener("drop", async (ev) => {
 
 // ---------------------------------------------------------------- 菜单 / 弹窗 / 主题 / 侧边栏
 
-$("btn-sidebar").onclick = () => {
-  const hidden = document.body.classList.toggle("side-hidden");
-  $("btn-sidebar").textContent = hidden ? "»" : "«";
-  localStorage.setItem("sidebar_visible", hidden ? "0" : "1");
-};
-if (localStorage.getItem("sidebar_visible") === "0") {
-  document.body.classList.add("side-hidden");
-  $("btn-sidebar").textContent = "»";
+// 统一侧边栏显隐：同步按钮箭头与 localStorage（三个标签按钮和自动场景共用）
+function setSidebarVisible(visible) {
+  document.body.classList.toggle("side-hidden", !visible);
+  $("btn-sidebar").textContent = visible ? "«" : "»";
+  localStorage.setItem("sidebar_visible", visible ? "1" : "0");
 }
+
+$("btn-sidebar").onclick = () => setSidebarVisible(document.body.classList.contains("side-hidden"));
+if (localStorage.getItem("sidebar_visible") === "0") setSidebarVisible(false);
 
 // ---------------------------------------------------------------- 侧边栏宽度拖动
 
@@ -2851,9 +2892,11 @@ if (localStorage.getItem("sidebar_visible") === "0") {
 // ---------------------------------------------------------------- 侧边栏标签切换（会话 / SFTP / 快捷命令）
 
 const STAB_NAMES = { sessions: "会话", sftp: "SFTP", cmds: "快捷命令" };
+let activeSideTab = "sessions";
 
 // 切换侧边栏标签页；skipAutoLoad=true 时不自动触发 SFTP 目录加载
 function activateSideTab(name, skipAutoLoad) {
+  activeSideTab = name;
   document.querySelectorAll(".stab-icon").forEach((t) => {
     if (t.dataset.tab === name) t.classList.add("active");
     else t.classList.remove("active");
@@ -2868,9 +2911,20 @@ function activateSideTab(name, skipAutoLoad) {
   }
 }
 
+// 三个竖排按钮：点击显示对应菜单并展开侧边栏；若该菜单已显示则折叠侧边栏
 (() => {
   const tabs = document.querySelectorAll(".stab-icon");
-  tabs.forEach((t) => { t.onclick = () => activateSideTab(t.dataset.tab); });
+  tabs.forEach((t) => {
+    t.onclick = () => {
+      const name = t.dataset.tab;
+      if (!document.body.classList.contains("side-hidden") && activeSideTab === name) {
+        setSidebarVisible(false);
+      } else {
+        activateSideTab(name);
+        setSidebarVisible(true);
+      }
+    };
+  });
 })();
 
 // ---------------------------------------------------------------- 快捷命令（localStorage 持久化，分组管理，点击发送到当前终端）
@@ -4952,7 +5006,7 @@ $("mi-guide").onclick = () => {
       sec("⑥ 多窗格（同步输入）",
         "「视图」菜单切换单/双/四窗格：子窗格右上角 ✕ 关闭该会话，其余会话自动前移压实，腾出的窗格显示首页。开启「同步输入」后，焦点终端敲入的命令同时广播到其他窗格的会话执行。") +
       sec("⑦ 侧边栏与弹窗",
-        "左上角 <b>« / »</b> 折叠/展开侧边栏，分隔条可拖宽。工具弹窗默认 720px、可拖拽改大小，每个工具分别记住上次的尺寸（重启后仍生效），关闭按钮在右下角；点遮罩不会关闭，已填内容与已启动的服务在关闭弹窗后仍保留（程序退出才清理）。") +
+        "左侧竖排三个按钮（会话 / SFTP / 快捷命令）点击展开对应菜单，再点同一按钮折叠侧边栏；也可用左上角 <b>« / »</b> 折叠/展开，分隔条可拖宽。关闭全部终端标签会自动展开会话页，SSH 连接成功会自动展开 SFTP 页。工具弹窗默认 720px、可拖拽改大小，每个工具分别记住上次的尺寸（重启后仍生效），关闭按钮在右下角；点遮罩不会关闭，已填内容与已启动的服务在关闭弹窗后仍保留（程序退出才清理）。") +
       sec("⑧ 工具菜单",
         "<b>网络/文件服务</b>：HTTP / FTP / TFTP 文件服务、TCP/UDP 调试助手、串口网络透传，可一键启停并显示运行状态。<b>协议调试</b>：Modbus RTU / TCP 主站请求与从站/服务器模拟（支持 01/02/03/04/05/06/0F/10 功能码、寄存器在线读写）、CRC 校验计算。<b>数据工具</b>：JSON/INI/XML/TOML 格式化、HEX 编辑器（支持整行编辑）、<b>浮点数 ↔ 十六进制</b>（float32/float64 双向转换，符号/指数/尾数分色）。<b>其他</b>：二维码/条码、IP 查询（留空查本机）、域名解析。工具可在「选项 → 快捷键设置」里配置快捷键，软件内任意位置按键即可打开/关闭工具弹窗。") +
       sec("⑨ 数据目录（重装不丢）",

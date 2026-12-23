@@ -296,7 +296,7 @@ body.side-hidden #side-splitter { display: none; }
 }
 /* 侧边栏翻页时钟（图标条底部、菜单名称上方）：机场翻页牌风格，数字块上下两半 + 中缝 */
 #side-clock {
-  margin-top: auto;
+  margin-top: 0;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -349,7 +349,7 @@ body.side-hidden #side-splitter { display: none; }
   user-select: none;
 }
 .strip-label {
-  margin-top: 0;
+  margin-top: auto;
   writing-mode: vertical-rl;
   text-orientation: mixed;
   align-self: center;
@@ -567,6 +567,9 @@ body.side-hidden #side-splitter { display: none; }
   min-width: 0;
 }
 .cred-cell input { flex: 1; min-width: 0; }
+.cred-cell select { flex: 1; min-width: 0; }
+#baud-cell select { flex: 0 0 40%; }   /* 波特率下拉 + 自定义输入框并列 */
+#in-baud-custom { flex: 1; min-width: 0; }
 .cred-cell .btn { flex-shrink: 0; }
 .conn-btn-cell {
   grid-column: 2 / -1;
@@ -1015,7 +1018,8 @@ input:focus, select:focus {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.f-size { width: 76px; text-align: right; color: var(--text-dim); flex-shrink: 0; }
+.f-size { width: 64px; text-align: right; color: var(--text-dim); flex-shrink: 0; }
+.f-time { width: 80px; text-align: right; color: var(--text-dim); flex-shrink: 0; font-size: 12px; }
 
 /* SFTP 排序表头：与列表列宽对齐 */
 #sftp-head {
@@ -1032,7 +1036,8 @@ input:focus, select:focus {
 #sftp-head .sh-col { flex: 1; min-width: 0; cursor: pointer; }
 #sftp-head .sh-col:hover { color: var(--text); }
 #sftp-head .sh-col.active { color: var(--accent); font-weight: 700; }
-#sftp-head .sh-size-col { flex: 0 0 76px; text-align: right; }
+#sftp-head .sh-size-col { flex: 0 0 64px; text-align: right; }
+#sftp-head .sh-time-col { flex: 0 0 80px; text-align: right; }
 .sh-arrow { font-style: normal; font-size: 10px; }
 
 /* ============ 服务器状态条（终端下方） ============ */
