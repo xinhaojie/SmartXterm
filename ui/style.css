@@ -1003,6 +1003,7 @@ input:focus, select:focus {
   gap: 6px;
   padding: 1px 8px;
   line-height: 1.4;
+  white-space: nowrap;
   cursor: default;
   font-family: Consolas, monospace;
   font-size: 13.5px;
@@ -1018,8 +1019,8 @@ input:focus, select:focus {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.f-size { width: 64px; text-align: right; color: var(--text-dim); flex-shrink: 0; }
-.f-time { width: 80px; text-align: right; color: var(--text-dim); flex-shrink: 0; font-size: 12px; }
+.f-size { width: 64px; text-align: right; color: var(--text-dim); flex-shrink: 0; white-space: nowrap; }
+.f-time { width: 90px; text-align: right; color: var(--text-dim); flex-shrink: 0; font-size: 12px; white-space: nowrap; }
 
 /* SFTP 排序表头：与列表列宽对齐 */
 #sftp-head {
@@ -1037,7 +1038,7 @@ input:focus, select:focus {
 #sftp-head .sh-col:hover { color: var(--text); }
 #sftp-head .sh-col.active { color: var(--accent); font-weight: 700; }
 #sftp-head .sh-size-col { flex: 0 0 64px; text-align: right; }
-#sftp-head .sh-time-col { flex: 0 0 80px; text-align: right; }
+#sftp-head .sh-time-col { flex: 0 0 90px; text-align: right; white-space: nowrap; }
 .sh-arrow { font-style: normal; font-size: 10px; }
 
 /* ============ 服务器状态条（终端下方） ============ */

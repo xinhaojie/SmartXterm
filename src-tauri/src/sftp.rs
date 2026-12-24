@@ -398,7 +398,10 @@ async fn op_upload_file(
 ) -> (Handle<ClientHandler>, Result<u64, String>) {
     let r = async {
         let sftp = sftp_session(&h).await?;
-        xfer_up_file(&app, id, &sftp, Path::new(&local), &remote, &remote, 0, 0, 0, 0).await
+        // display_total 用本地文件大小：前端进度条按 total>0 过滤，传 0 会导致
+        // 单文件上传没有任何进度显示（目录上传有 total_bytes 所以正常）
+        let total = tokio::fs::metadata(&local).await.map(|m| m.len()).unwrap_or(0);
+        xfer_up_file(&app, id, &sftp, Path::new(&local), &remote, &remote, 0, total, 0, 0).await
     }
     .await;
     (h, r)

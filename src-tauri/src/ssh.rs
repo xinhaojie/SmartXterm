@@ -249,19 +249,30 @@ async fn io_loop(
     mut input_rx: mpsc::Receiver<Vec<u8>>,
     mut resize_rx: mpsc::Receiver<(u16, u16)>,
 ) {
-    // 输出批量合并：攒 16ms 或 32KB 再发一次，事件数降一个数量级，肉眼无延迟。
-    // 例外：小数据（交互回显/tab 补全，<1KB）到达即发不等合并窗口——局域网下
-    // 16ms ticker 是输入"不跟手"的主要延迟源之一。
+    // 输出批量合并：交互小数据（<1KB）到达即发不等合并窗口——局域网下
+    // 16ms ticker 是输入"不跟手"的主要延迟源之一；数据洪流（tar 解压/编译，
+    // 持续数 MB）时事件本身也要节流：满 64KB 才立即冲、ticker 上积压 >=8KB
+    // 时至少间隔 48ms 才发 —— 事件数从 ~60/s 降到 ~20/s，每事件带 base64
+    // payload 的 IPC 开销显著减小，避免 webview 事件洪流挤压键盘/交互。
     const FLUSH_MS: u64 = 16;
-    const FLUSH_BYTES: usize = 32 * 1024;
+    const FLUSH_BYTES: usize = 64 * 1024;
     const SMALL_FLUSH_BYTES: usize = 1024;
+    const BURST_MIN: usize = 8 * 1024;      // 积压超过此值视为洪流进行中
+    const BURST_INTERVAL_MS: u128 = 48;     // 洪流时的最小事件间隔
     let mut pending: Vec<u8> = Vec::with_capacity(FLUSH_BYTES);
     let mut ticker = tokio::time::interval(Duration::from_millis(FLUSH_MS));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_flush = std::time::Instant::now();
 
     loop {
         tokio::select! {
-            _ = ticker.tick() => flush_pending(&app, id, &mut pending),
+            _ = ticker.tick() => {
+                // 洪流中（积压 >=8KB）至少间隔 48ms 才发一个事件；小积压（交互）立即发
+                if pending.len() < BURST_MIN || last_flush.elapsed().as_millis() >= BURST_INTERVAL_MS {
+                    flush_pending(&app, id, &mut pending);
+                    last_flush = std::time::Instant::now();
+                }
+            }
             r = input_rx.recv() => {
                 match r {
                     Some(data) => {
@@ -284,16 +295,17 @@ async fn io_loop(
                     Some(ChannelMsg::Data { ref data }) => {
                         if !closed.load(Ordering::Relaxed) {
                             pending.extend_from_slice(data);
-                            // 满 32KB 立即冲刷；或当前积压很小（交互回显）立即冲刷不等 ticker
+                            // 满 64KB 立即冲刷；或当前积压很小（交互回显）立即冲刷不等 ticker
                             if pending.len() >= FLUSH_BYTES || pending.len() < SMALL_FLUSH_BYTES {
                                 flush_pending(&app, id, &mut pending);
+                                last_flush = std::time::Instant::now();
                             }
                         }
                     }
                     Some(ChannelMsg::ExtendedData { ref data, .. }) => {
                         if !closed.load(Ordering::Relaxed) {
                             pending.extend_from_slice(data);
-                            if pending.len() >= FLUSH_BYTES { flush_pending(&app, id, &mut pending); }
+                            if pending.len() >= FLUSH_BYTES { flush_pending(&app, id, &mut pending); last_flush = std::time::Instant::now(); }
                         }
                     }
                     Some(ChannelMsg::ExitStatus { .. }) => {}

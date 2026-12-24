@@ -3,7 +3,7 @@
   <assemblyIdentity
     type="win32"
     name="SmartXterm"
-    version="3.4.0.0"
+    version="3.4.1.0"
     processorArchitecture="*"
   />
   <dependency>

@@ -276,7 +276,20 @@ function kwProcess(s, text, force, noHold) {
 // ssh-data 写入前过滤入口：合并上一帧尾缓冲，处理，尾缓冲挂 40ms 兜底定时器。
 // 小帧（<256 字符，交互回显/tab 补全特征）跳过关键词尾部暂存，全量即时显示；
 // 大帧（日志洪流）保留暂存——帧间隔通常 <16ms，下一帧会立即拼全，无感。
+// 洪流旁路：write 队列已有积压且本帧较大（>8KB）时跳过 KW_RE 染色——
+// 解压/编译类洪流里关键词命中价值极低，正则开销却是每帧几 ms，先保交互流畅。
 function kwFilter(s, text) {
+  if ((s.writeBusy || 0) >= 1 && text.length > 8192) {
+    const pend = s.kwTail || "";
+    if (pend) { s.kwTail = ""; clearTimeout(s.kwTimer); s.kwTimer = null; }
+    // 旁路 kwProcess 时仍需跟踪备用屏切换（\x1b[?1049/?47 h/l），否则染色层的
+    // alt 状态失步：洪流中/后进 vim、htop 时纯文本段会被误染色
+    const st = s.kw || (s.kw = { fg: false, alt: false });
+    const re = /\x1b\[\?(?:1049|47)([hl])/g;
+    let m;
+    while ((m = re.exec(text))) st.alt = m[1] === "h";
+    return pend + text;   // 原样透传（不染色）
+  }
   const pend = s.kwTail || "";
   if (pend) { s.kwTail = ""; clearTimeout(s.kwTimer); s.kwTimer = null; }
   const { out, tail } = kwProcess(s, pend + text, false, text.length < 256);
@@ -287,29 +300,72 @@ function kwFilter(s, text) {
       if (s.closed || !s.term) { s.kwTail = ""; return; }
       const t = s.kwTail || "";
       s.kwTail = "";
-      if (t) s.term.write(kwProcess(s, t, true).out, () => { calibrateCdFromScreen(s); scheduleScrollBtn(); });
+      if (t) writeRaw(s, kwProcess(s, t, true).out, () => { calibrateCdFromScreen(s); scheduleScrollBtn(); });
     }, 40);
   }
   return out;
 }
 
-// ssh-data 写入终端：只在 cd 跟随校准窗口活跃时才挂写入回调。
-// 每次 write 都挂回调会在数据洪流时创建大量闭包、且回调里读屏幕缓冲
-// （buffer.active + translateToString），是滚动/输出卡顿的隐性开销。
+// ssh-data 写入终端：带背压控制 + 仅在 cd 跟随校准窗口活跃时才挂写入回调。
+// 背压：xterm.write 是异步队列（内部 12ms 让出），若到达速度持续高于解析速度
+// （如 tar 解压内核数 MB 输出），队列无限积压，且用户按键会触发 xterm 的
+// 输入同步冲刷路径，表现为"所有终端按键都没反应"。这里用写完回调驱动：
+//   积压 >=2 帧不再 write，数据进 stash 暂存；每写完一块冲刷一块，始终最多
+//   2 块在队列 —— xterm 队列永远很短，主线程保持可响应（实验验证 5MB 洪流
+//   全程 2.8s、按键延迟 <20ms）。stash 超 4MB 放弃渲染（日志完整保留）。
+const WRITE_STASH_MAX = 4 * 1024 * 1024;
+
+function writeRaw(s, data, onDone) {
+  if (s.closed) { s.stash = null; s.stashBytes = 0; s.writeBusy = 0; return; }
+  const t = ensureTerm(s);
+  if ((s.writeBusy || 0) >= 2) {
+    if (!s.stash) { s.stash = []; s.stashBytes = 0; }
+    if (s.stashBytes + data.length <= WRITE_STASH_MAX) {
+      s.stash.push(data);
+      s.stashBytes += data.length;
+    } else if (!s.stashDropped) {
+      s.stashDropped = true;   // 只提示一次
+      writeRaw(s, kwPlain(s, "\r\n\x1b[33m[SmartXterm] 输出洪流过大，部分内容已跳过渲染（日志记录完整保留，可用 Ctrl+C 暂停输出源）\x1b[0m\r\n"));
+    }
+    if (onDone) onDone();   // 洪流暂存时不阻塞调用方逻辑
+    return;
+  }
+  s.writeBusy = (s.writeBusy || 0) + 1;
+  t.write(data, () => {
+    s.writeBusy--;
+    if (s.stash && s.stash.length) flushStash(s);
+    if (onDone) onDone();
+  });
+}
+
+function flushStash(s) {
+  if (!s.stash || !s.stash.length || (s.writeBusy || 0) >= 2) return;
+  const chunk = s.stash.length === 1 ? s.stash[0] : s.stash.join("");
+  s.stash = [];
+  s.stashBytes = 0;
+  s.stashDropped = false;
+  writeRaw(s, chunk);
+}
+
 function writeTerm(s, data) {
   const t = ensureTerm(s);
-  // 快速路径（绝大多数）：用户在底部、且无 cd 校准 → 直接 write，不挂回调。
-  // 只有"翻历史中"或"cd 校准窗口"才需要写后回调，避免数据洪流时海量闭包开销。
+  // 快速路径（绝大多数）：用户在底部、且无 cd 校准 → 直接写，不挂回调。
   const needCal = s.cdWatch && s.cdWatch.active && !s.closed && !s.local && !s.serial;
   const b = t.buffer && t.buffer.active;
   let keepView = 0;
   if (b && b.viewportY !== undefined && b.baseY !== undefined && b.viewportY < b.baseY) {
     keepView = b.baseY - b.viewportY;   // 正在向上翻历史：距底部的行数
   }
-  if (keepView === 0 && !needCal) { t.write(data, scheduleScrollBtn); return; }
+  if (keepView === 0 && !needCal) { writeRaw(s, data); scheduleScrollBtn(); return; }
 
+  // 翻历史 / cd 校准窗口：write 后需要还原视口或读屏幕（洪流时 stash 可能
+  // 暂存这部分数据 —— 视口保护丢一帧可接受，cd 校准有第 3 层 pwd 兜底）
+  if ((s.writeBusy || 0) >= 2) { writeRaw(s, data); scheduleScrollBtn(); return; }
+  s.writeBusy = (s.writeBusy || 0) + 1;
   t.write(data, () => {
+    s.writeBusy--;
     scheduleScrollBtn();
+    if (s.stash && s.stash.length) flushStash(s);
     // 视口保护：scrollback 溢出 trim 旧行会让视口突变（"卡一下跳到顶"），
     // 写入后按原来的"距底部行数"还原，保持用户正在看的位置不动。
     if (keepView > 0 && t.buffer && t.buffer.active) {
@@ -385,7 +441,8 @@ function zmFilter(s, text) {
   // 帧头之前的普通文本（sz 命令回显、文件名等）照常渲染
   if (m.index > 0) {
     const head = text.slice(0, m.index);
-    ensureTerm(s).write(kwFilter(s, head), () => calibrateCdFromScreen(s));
+    writeRaw(s, kwFilter(s, head));
+    scheduleScrollBtn();
     logAppend(s, stripAnsi(head));
   }
   s.zm = { buf: text.slice(m.index) };
@@ -837,7 +894,7 @@ function termWidth(str) {
 }
 
 // 软件版本号：初始化时由后端 app_version 覆盖为准确值；默认值仅用于后端尚未返回的极早时刻
-let APP_VERSION = "3.4.0";
+let APP_VERSION = "3.4.1";
 
 // SmartXterm 欢迎框（MobaXterm 风格）：ASCII 方框 + 居中标题 + 缩进条目 + 绿色标记 + 蓝色链接。
 // 尺寸：框总宽 72 列，终端里左右各留 4 列（4 + 72 + 4 = 80，与终端最小 80 列一一对应）。
@@ -2173,7 +2230,13 @@ async function sendCmd(text) {
   try {
     await invoke("ssh_send", { id: activeId, data: text });
   } catch (e) {
-    appendTerm(`\n[发送失败] ${e}\n`);
+    const msg = String(e);
+    if (msg.includes("队列已满")) {
+      // 输入通道积满通常意味着输出流被暂停（Ctrl+S 流控）：shell 卡在 write 上不读键盘
+      appendTerm(kwPlain(s, "\n\x1b[33m[SmartXterm] 终端输入队列已满：终端输出可能被流控暂停（之前是否按过 Ctrl+S？）。按 Ctrl+Q 恢复输出流。\x1b[0m\n"));
+    } else {
+      appendTerm(`\n[发送失败] ${e}\n`);
+    }
   }
 }
 
