@@ -894,7 +894,7 @@ function termWidth(str) {
 }
 
 // 软件版本号：初始化时由后端 app_version 覆盖为准确值；默认值仅用于后端尚未返回的极早时刻
-let APP_VERSION = "3.4.1";
+let APP_VERSION = "3.4.2";
 
 // SmartXterm 欢迎框（MobaXterm 风格）：ASCII 方框 + 居中标题 + 缩进条目 + 绿色标记 + 蓝色链接。
 // 尺寸：框总宽 72 列，终端里左右各留 4 列（4 + 72 + 4 = 80，与终端最小 80 列一一对应）。
@@ -1028,13 +1028,40 @@ function ensureTerm(s) {
 function mountTerm(s, container) {
   if (!s || !container) return;
   ensureTerm(s);
+  // DOM 移动（appendChild 到新容器）会让浏览器重置脱离文档节点的 scrollTop：
+  // xterm 的 .xterm-viewport 滚动条归零，而内部 ydisp 不变 → "切标签后滚动条
+  // 跑顶端、滚轮一动内容跳顶"。xterm 的 _handleScroll 在元素 detached 期间
+  // （offsetParent 为空）直接忽略 scroll 事件，所以 ydisp 从未丢失；丢失的只是
+  // DOM scrollTop，且只有渲染活动（输入/新数据触发 refresh→syncScrollArea）才会
+  // 把它拉回 ydisp 对应位置——静止时没人管。这里挂载后主动按 ydisp 恢复。
+  // 注意：必须先强制布局 flush（读 offsetHeight），否则刚插入的元素布局未算、
+  // scrollTop 赋值会被 clamp 到 0（rAF 也在下一轮布局前，同样被 clamp）——
+  // 此前两轮修复无效正是这个原因。scrollToLine/scrollLines 只改 ydisp，
+  // ydisp 未变时是 no-op，修不了 DOM 滚动条。
+  let vp = null;
+  try { vp = s.termBox.querySelector(".xterm-viewport"); } catch (_) {}
   for (const c of [...container.children]) {
     if (c !== s.termBox && String(c.className || "").includes("xterm-box")) {
       container.removeChild(c);
     }
   }
-  if (s.termBox.parentElement !== container) container.appendChild(s.termBox);
+  const moved = s.termBox.parentElement !== container;
+  if (moved) container.appendChild(s.termBox);
   fitTerm(s);
+  if (moved && vp) {
+    const restore = () => {
+      try {
+        void vp.offsetHeight;   // 强制同步布局，scrollTop 赋值不再被 clamp
+        const b = s.term.buffer.active;
+        if (!b || b.viewportY <= 0) return;
+        const rowH = vp.scrollHeight / Math.max(1, b.length);
+        const target = b.viewportY * rowH;
+        if (Math.abs(vp.scrollTop - target) >= 1) vp.scrollTop = target;
+      } catch (_) {}
+    };
+    restore();
+    requestAnimationFrame(() => requestAnimationFrame(restore));   // 双帧兜底
+  }
   scheduleScrollBtn();   // 切换会话后同步悬浮按钮显隐
 }
 
